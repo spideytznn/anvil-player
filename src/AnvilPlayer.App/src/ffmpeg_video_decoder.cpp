@@ -4288,7 +4288,6 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
         queued.width = srcW;
         queued.height = srcH;
         queued.color = MergeFrameColorMetadata(frame, streamColorMetadata_);
-        queued.hdr10PlusPayload = ExtractHdr10PlusPayload(frame);
         queued.hdr10Plus = ExtractHdr10PlusMetadata(frame);
         if (queued.hdr10Plus) {
             hdr10PlusDetected_.store(true);
@@ -4375,7 +4374,6 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
     queued.chromaLocation = frame->chroma_location != AVCHROMA_LOC_UNSPECIFIED
         ? frame->chroma_location : streamChromaLocation_;
     queued.color = MergeFrameColorMetadata(frame, streamColorMetadata_);
-    queued.hdr10PlusPayload = ExtractHdr10PlusPayload(frame);
     queued.hdr10Plus = ExtractHdr10PlusMetadata(frame);
     if (queued.hdr10Plus) {
         hdr10PlusDetected_.store(true);
@@ -4509,7 +4507,6 @@ bool FfmpegVideoDecoder::TryBuildD3D12TextureFrame(AVFrame* frame,
     out.color = MergeFrameColorMetadata(frame, streamColorMetadata_);
     out.chromaLocation = frame->chroma_location != AVCHROMA_LOC_UNSPECIFIED
         ? frame->chroma_location : streamChromaLocation_;
-    out.hdr10PlusPayload = ExtractHdr10PlusPayload(frame);
     out.hdr10Plus = ExtractHdr10PlusMetadata(frame);
     out.dolbyVisionRpu = ExtractDolbyVisionRpu(frame);
     out.pts = pts;
@@ -5159,14 +5156,14 @@ std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractDolby
 
     // Color matrices (YCC<->RGB and RGB->LMS, both row-major 3x3).
     for (int i = 0; i < 9; ++i) {
-        out->yccToRgb[i] = static_cast<float>(RationalToDouble(color->ycc_to_rgb_matrix[i]));
-        out->rgbToLms[i] = static_cast<float>(RationalToDouble(color->rgb_to_lms_matrix[i]));
+        out->yccToRgb[i] = static_cast<float>(SignedColorCoefficient(color->ycc_to_rgb_matrix[i]));
+        out->rgbToLms[i] = static_cast<float>(SignedColorCoefficient(color->rgb_to_lms_matrix[i]));
         out->yccToRgbCode[i] = static_cast<int16_t>(std::clamp(
-            std::llround(RationalToDouble(color->ycc_to_rgb_matrix[i]) * static_cast<double>(1 << 13)),
+            std::llround(SignedColorCoefficient(color->ycc_to_rgb_matrix[i]) * static_cast<double>(1 << 13)),
             static_cast<long long>(std::numeric_limits<int16_t>::min()),
             static_cast<long long>(std::numeric_limits<int16_t>::max())));
         out->rgbToLmsCode[i] = static_cast<int16_t>(std::clamp(
-            std::llround(RationalToDouble(color->rgb_to_lms_matrix[i]) * static_cast<double>(1 << 14)),
+            std::llround(SignedColorCoefficient(color->rgb_to_lms_matrix[i]) * static_cast<double>(1 << 14)),
             static_cast<long long>(std::numeric_limits<int16_t>::min()),
             static_cast<long long>(std::numeric_limits<int16_t>::max())));
     }

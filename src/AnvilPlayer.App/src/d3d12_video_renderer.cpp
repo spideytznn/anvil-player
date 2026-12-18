@@ -266,10 +266,9 @@ float SampleHdr10PlusBezier(const Hdr10PlusFrameMetadata& metadata,
 }
 
 void FillHdr10PlusConstants(CompositionConstants& constants,
-                            const NativeVideoFrame& frame,
-                            const bool enabled) noexcept {
+                            const NativeVideoFrame& frame) noexcept {
     const Hdr10PlusFrameMetadata* metadata = frame.hdr10Plus.get();
-    if (!enabled || !metadata || !metadata->valid || !metadata->toneMappingPresent) return;
+    if (!UseHdr10PlusMapping(metadata, FrameDolbyVisionMetadata(frame) != nullptr)) return;
     constants.hdr10PlusA[0] = 1.0f;
     constants.hdr10PlusA[1] = std::max(metadata->targetedPeakNits, 1.0f);
     constants.hdr10PlusA[2] = std::max(metadata->sourcePeakNits, 1.0f);
@@ -357,7 +356,7 @@ void FillInterpolationDisplayEndpoint(
     if (hdrInput) {
         // Dynamic metadata is deliberately internalized per endpoint. The
         // generated frame has no meaningful ST 2094-40 payload of its own.
-        FillHdr10PlusConstants(constants, frame, true);
+        FillHdr10PlusConstants(constants, frame);
         FillHdrToneCurveConstants(constants.hdrToneCurve, constants.padding,
                                   frame, settings, hdrOutput, true);
     }
@@ -3129,8 +3128,7 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
     const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         frame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
-    FillHdr10PlusConstants(constants, frame,
-                           !nvidiaHdrOutput_.Hdr10PlusGamingActive());
+    FillHdr10PlusConstants(constants, frame);
     const uint64_t hdrToneCurveFingerprint = FillHdrToneCurveConstants(
         constants.hdrToneCurve, constants.padding, frame, videoSettings_, hdrOutput,
         fixedInterpolationDisplayDomain);
@@ -3355,8 +3353,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
     const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         frame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
-    FillHdr10PlusConstants(constants, frame,
-                           !nvidiaHdrOutput_.Hdr10PlusGamingActive());
+    FillHdr10PlusConstants(constants, frame);
     const uint64_t hdrToneCurveFingerprint = FillHdrToneCurveConstants(
         constants.hdrToneCurve, constants.padding, frame, videoSettings_, hdrOutput,
         fixedInterpolationDisplayDomain);
@@ -3849,8 +3846,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         renderFrame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
-    FillHdr10PlusConstants(constants, renderFrame,
-                           !nvidiaHdrOutput_.Hdr10PlusGamingActive());
+    FillHdr10PlusConstants(constants, renderFrame);
     const uint64_t hdrToneCurveFingerprint = FillHdrToneCurveConstants(
         constants.hdrToneCurve, constants.padding, renderFrame, videoSettings_, hdrOutput,
         fixedInterpolationDisplayDomain);
@@ -5355,46 +5351,37 @@ bool D3D12VideoRenderer::SetHdrOutputState(const NativeVideoFrame& frame,
 
     nvidiaHdrOutput_.SetLogHandler(
         [this](const std::wstring& message) { Log(LogLevel::Info, message); });
-    bool hdr10PlusDisplayPath = false;
+    // NVAPI Gaming switches the output mode but does not transmit ST 2094-40.
+    // Keep movie dynamic mapping on the source and signal standard HDR10.
+    const bool localDynamic = UseHdr10PlusMapping(
+        frame.hdr10Plus.get(), FrameDolbyVisionMetadata(frame) != nullptr);
     if (active) {
-        hdr10PlusDisplayPath = !fixedInterpolationDisplayDomain &&
-            videoSettings_.displayMetadataPassthrough &&
-            frame.hdr10PlusPayload && !frame.hdr10PlusPayload->empty() &&
-            nvidiaHdrOutput_.ApplyHdr10PlusGaming(host_.load(), frame.color);
-        if (!hdr10PlusDisplayPath) {
-            auto outputColor = frame.color;
-            if (fixedInterpolationDisplayDomain) {
-                const double targetPeak =
-                    TargetPeakNits(videoSettings_, displayCapabilities_);
-                outputColor.masteringDisplay.hasPrimaries = true;
-                outputColor.masteringDisplay.red = {0.708, 0.292};
-                outputColor.masteringDisplay.green = {0.170, 0.797};
-                outputColor.masteringDisplay.blue = {0.131, 0.046};
-                outputColor.masteringDisplay.whitePoint = {0.3127, 0.3290};
-                outputColor.masteringDisplay.hasLuminance = true;
-                outputColor.masteringDisplay.minLuminanceNits = 0.005;
-                outputColor.masteringDisplay.maxLuminanceNits = targetPeak;
-                outputColor.contentLight.hasValues = true;
-                outputColor.contentLight.maxContentLightLevelNits =
-                    static_cast<int>(std::lround(targetPeak));
-                outputColor.contentLight.maxFrameAverageLightLevelNits =
-                    static_cast<int>(std::lround(targetPeak));
-            }
-            nvidiaHdrOutput_.ApplyHdr10(host_.load(), outputColor);
+        auto outputColor = frame.color;
+        if (fixedInterpolationDisplayDomain || localDynamic) {
+            const double targetPeak =
+                TargetPeakNits(videoSettings_, displayCapabilities_);
+            outputColor.masteringDisplay.hasPrimaries = true;
+            outputColor.masteringDisplay.red = {0.708, 0.292};
+            outputColor.masteringDisplay.green = {0.170, 0.797};
+            outputColor.masteringDisplay.blue = {0.131, 0.046};
+            outputColor.masteringDisplay.whitePoint = {0.3127, 0.3290};
+            outputColor.masteringDisplay.hasLuminance = true;
+            outputColor.masteringDisplay.minLuminanceNits = 0.005;
+            outputColor.masteringDisplay.maxLuminanceNits = targetPeak;
+            outputColor.contentLight.hasValues = true;
+            outputColor.contentLight.maxContentLightLevelNits =
+                static_cast<int>(std::lround(targetPeak));
+            outputColor.contentLight.maxFrameAverageLightLevelNits =
+                static_cast<int>(std::lround(targetPeak));
         }
+        nvidiaHdrOutput_.ApplyHdr10(host_.load(), outputColor);
     } else {
         nvidiaHdrOutput_.Restore();
     }
-    if (frame.hdr10Plus && frame.hdr10Plus->valid &&
-        loggedHdr10PlusFingerprint_ == 0) {
+    if (localDynamic && !loggedHdr10PlusFingerprint_) {
         loggedHdr10PlusFingerprint_ = frame.hdr10Plus->fingerprint;
-        Log(LogLevel::Info,
-            L"HDR10+ dynamic metadata frame fingerprint=" +
-                std::to_wstring(frame.hdr10Plus->fingerprint) +
-                L" path=" +
-                std::wstring(hdr10PlusDisplayPath
-                                 ? L"nvapi_hdr10plus_gaming"
-                                 : L"shader_st2094_40"));
+        Log(LogLevel::Info, L"HDR10+ path=shader_st2094_40 " +
+            Hdr10PlusFrameSummary(frame.hdr10Plus.get()));
     }
 
     // Dolby Vision is already display-mapped by libplacebo/RPU processing, so
@@ -5409,10 +5396,6 @@ bool D3D12VideoRenderer::SetHdrOutputState(const NativeVideoFrame& frame,
             const auto chromaticity = [](const double value) {
                 return static_cast<UINT16>(
                     std::clamp(value * 50000.0, 0.0, 65535.0) + 0.5);
-            };
-            const auto luminance = [](const double value) {
-                return static_cast<UINT>(
-                    std::clamp(value * 10000.0, 0.0, 4294967295.0) + 0.5);
             };
             DXGI_HDR_METADATA_HDR10 metadata{};
             const auto& mastering = frame.color.masteringDisplay;
@@ -5447,8 +5430,8 @@ bool D3D12VideoRenderer::SetHdrOutputState(const NativeVideoFrame& frame,
                 : (appSideDisplayMapping
                        ? std::clamp(sourceMasteringPeak, 100.0, targetPeakNits)
                        : sourceMasteringPeak);
-            metadata.MaxMasteringLuminance = luminance(signaledPeak);
-            metadata.MinMasteringLuminance = luminance(
+            metadata.MaxMasteringLuminance = DxgiMasteringPeak(signaledPeak);
+            metadata.MinMasteringLuminance = DxgiMasteringBlack(
                 fixedInterpolationDisplayDomain
                     ? 0.005
                     : (mastering.hasLuminance

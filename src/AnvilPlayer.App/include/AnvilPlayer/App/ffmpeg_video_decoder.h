@@ -123,7 +123,6 @@ struct NativeVideoFrame {
     AVPixelFormat softwareFormat = AV_PIX_FMT_NONE;
     AVChromaLocation chromaLocation = AVCHROMA_LOC_UNSPECIFIED;
     anvil::playback::VideoColorMetadata color;
-    std::shared_ptr<const std::vector<std::uint8_t>> hdr10PlusPayload;
     // Parsed SMPTE ST 2094-40 metadata used for app-side per-frame tone mapping
     // when display metadata passthrough is disabled.
     std::shared_ptr<const Hdr10PlusFrameMetadata> hdr10Plus;

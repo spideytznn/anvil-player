@@ -1141,6 +1141,18 @@ void TestAudioPassthroughPlanningFallsBackToPcm() {
     assert(plan.audioReason == L"codec_not_bitstream_candidate_fallback_pcm");
 }
 
+void TestHdrSignalUnits() {
+    using namespace anvil::app;
+    assert(SignedColorCoefficient({-4096, 8192}) == -0.5);
+    assert(SignedColorCoefficient({-4096, 16384}) == -0.25);
+    assert(SignedColorCoefficient({42, 0}) == 0.0);
+    assert(RationalToDouble({-1, 1000}) == 0.0);
+    assert(DxgiMasteringPeak(1000.0) == 1000);
+    assert(DxgiMasteringBlack(0.005) == 50);
+    assert(DxgiMasteringPeak(std::numeric_limits<double>::infinity()) == 0);
+    assert(DxgiMasteringBlack(-1.0) == 0);
+}
+
 void TestHdr10PlusFrameMetadataExtraction() {
     AVFrame* frame = av_frame_alloc();
     assert(frame);
@@ -1170,6 +1182,8 @@ void TestHdr10PlusFrameMetadataExtraction() {
     assert(metadata->valid);
     assert(metadata->numWindows == 1);
     assert(metadata->anchorCount == 2);
+    assert(anvil::app::UseHdr10PlusMapping(metadata.get(), false));
+    assert(!anvil::app::UseHdr10PlusMapping(metadata.get(), true));
     AssertNear(metadata->targetedPeakNits, 1000.0f);
     assert(std::abs(metadata->sourcePeakNits - 1000.0f) < 0.01f);
     assert(std::abs(metadata->averageMaxRgbNits - 300.0f) < 0.01f);
@@ -1185,6 +1199,8 @@ void TestHdr10PlusFrameMetadataExtraction() {
     assert(generated->valid);
     assert(!generated->toneMappingPresent);
     assert(generated->anchorCount == 0);
+    assert(anvil::app::UseHdr10PlusMapping(generated.get(), false));
+    assert(!anvil::app::UseHdr10PlusMapping(nullptr, false));
 
     transform.maxscl[0] = AVRational{0, 1};
     transform.maxscl[1] = AVRational{0, 1};
@@ -1193,6 +1209,7 @@ void TestHdr10PlusFrameMetadataExtraction() {
     const auto unavailable = anvil::app::ExtractHdr10PlusMetadata(frame);
     assert(unavailable);
     assert(!unavailable->valid);
+    assert(!anvil::app::UseHdr10PlusMapping(unavailable.get(), false));
     av_frame_free(&frame);
 }
 
@@ -1236,6 +1253,7 @@ int main() {
     TestDolbyVisionPlaybackPlanPrefersSystemExtensions();
     TestDisplayMetadataPassthroughDefaults();
     TestAudioPassthroughPlanningFallsBackToPcm();
+    TestHdrSignalUnits();
     TestHdr10PlusFrameMetadataExtraction();
     std::cout << "PlaybackCore tests passed\n";
     return 0;

@@ -43,6 +43,11 @@ struct Hdr10PlusFrameMetadata {
 
 // FFmpeg AVRational -> double (0 if invalid).
 double RationalToDouble(AVRational value);
+// Dolby's YCC -> RGB and RGB -> LMS coefficients are signed Q13/Q14.
+double SignedColorCoefficient(AVRational value) noexcept;
+std::uint32_t DxgiMasteringPeak(double nits) noexcept;
+std::uint32_t DxgiMasteringBlack(double nits) noexcept;
+bool UseHdr10PlusMapping(const Hdr10PlusFrameMetadata* metadata, bool dolbyVision) noexcept;
 
 // FFmpeg enum -> playback enum mappings.
 anvil::playback::VideoColorPrimaries MapColorPrimaries(AVColorPrimaries value);
@@ -58,7 +63,6 @@ anvil::playback::VideoColorMetadata MergeFrameColorMetadata(
     const AVFrame* frame,
     const anvil::playback::VideoColorMetadata& defaults);
 
-std::shared_ptr<const std::vector<std::uint8_t>> ExtractHdr10PlusPayload(const AVFrame* frame);
 std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVFrame* frame);
 std::wstring Hdr10PlusFrameSummary(const Hdr10PlusFrameMetadata* metadata);
 std::shared_ptr<const std::vector<std::uint8_t>> ExtractDolbyVisionRpu(const AVFrame* frame);

@@ -3,6 +3,7 @@
 #include "AnvilPlayer/App/string_util.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iomanip>
 #include <sstream>
 
@@ -11,7 +12,6 @@ extern "C" {
 #include <libavutil/frame.h>
 #include <libavutil/hdr_dynamic_metadata.h>
 #include <libavutil/mastering_display_metadata.h>
-#include <libavutil/mem.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/rational.h>
 }
@@ -25,12 +25,26 @@ using anvil::playback::VideoColorRange;
 using anvil::playback::VideoMatrixCoefficients;
 using anvil::playback::VideoTransferCharacteristic;
 
+double SignedColorCoefficient(const AVRational value) noexcept {
+    return value.den > 0 ? av_q2d(value) : 0.0;
+}
+
 double RationalToDouble(const AVRational value) {
-    if (value.num <= 0 || value.den <= 0) {
-        return 0.0;
-    }
-    const double result = av_q2d(value);
-    return std::isfinite(result) ? result : 0.0;
+    return std::max(0.0, SignedColorCoefficient(value));
+}
+
+std::uint32_t DxgiMasteringPeak(const double nits) noexcept {
+    return std::isfinite(nits)
+        ? static_cast<std::uint32_t>(std::lround(std::clamp(nits, 0.0, 10000.0))) : 0;
+}
+
+std::uint32_t DxgiMasteringBlack(const double nits) noexcept {
+    return std::isfinite(nits)
+        ? static_cast<std::uint32_t>(std::lround(std::clamp(nits, 0.0, 10000.0) * 10000.0)) : 0;
+}
+
+bool UseHdr10PlusMapping(const Hdr10PlusFrameMetadata* metadata, const bool dolbyVision) noexcept {
+    return !dolbyVision && metadata && metadata->valid;
 }
 
 VideoColorPrimaries MapColorPrimaries(const AVColorPrimaries value) {
@@ -190,24 +204,6 @@ VideoColorMetadata MergeFrameColorMetadata(const AVFrame* frame, const VideoColo
     return metadata;
 }
 
-std::shared_ptr<const std::vector<std::uint8_t>> ExtractHdr10PlusPayload(const AVFrame* frame) {
-    const AVFrameSideData* sideData = frame
-                                          ? av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)
-                                          : nullptr;
-    if (!sideData || sideData->size < sizeof(AVDynamicHDRPlus)) return {};
-
-    const auto* metadata = reinterpret_cast<const AVDynamicHDRPlus*>(sideData->data);
-    std::uint8_t* payload = nullptr;
-    std::size_t payloadSize = 0;
-    if (av_dynamic_hdr_plus_to_t35(metadata, &payload, &payloadSize) < 0 || !payload || payloadSize == 0) {
-        av_free(payload);
-        return {};
-    }
-    auto result = std::make_shared<std::vector<std::uint8_t>>(payload, payload + payloadSize);
-    av_free(payload);
-    return result;
-}
-
 std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVFrame* frame) {
     const AVFrameSideData* sideData = frame
                                           ? av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)
@@ -265,6 +261,7 @@ std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVF
                                     metadata->kneePointY > 0.0f && metadata->kneePointY < 1.0f;
     const bool validPeaks = metadata->targetedPeakNits > 0.0f && metadata->sourcePeakNits > 0.0f;
     if (!validExplicitCurve && validPeaks) {
+        metadata->toneMappingPresent = false;
         // ST 2094-40 permits scene statistics without an authored curve. Use
         // a two-segment curve that is linear through half of the target range,
         // then compresses smoothly to the scene peak. When the authored target
