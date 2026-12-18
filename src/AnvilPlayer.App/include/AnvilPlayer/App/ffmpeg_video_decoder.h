@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnvilPlayer/App/color_metadata_util.h"
+#include "AnvilPlayer/App/d3d12_frame_graph.h"
 #include "AnvilPlayer/App/log_sink_ptr.h"
 #include "AnvilPlayer/App/playback_timing_math.h"
 #include "AnvilPlayer/App/video_texture_sampling_math.h"
@@ -61,10 +62,8 @@ struct NativeSubtitleBitmap {
     }
 };
 
-// Raw 10-bit YUV 4:2:0 planar frame data (yuv420p10le layout) carried from the
-// software decoder to the renderer without RGB conversion. Used for Dolby Vision
-// streams, where the renderer must reshape the original IPT-encoded YUV on the
-// GPU (swscale's YUV->RGB conversion would destroy the IPT structure).
+// Either a retained FFmpeg 4:2:0 frame or a packed Dolby Vision surface.
+// The strides describe the NV12/P010 destination layout.
 struct NativeYuvPlanes {
     int width = 0;
     int height = 0;
@@ -75,9 +74,27 @@ struct NativeYuvPlanes {
     // NV12/P010 upload). Layout: Y (yStride*height), then UV (uvStride*height/2).
     std::shared_ptr<const std::vector<uint8_t>> data;
 
+    std::shared_ptr<const AVFrame> decoded;
+    std::size_t retainedBytes = 0;
+
     bool HasData() const {
-        return data && !data->empty() && width > 0 && height > 0 && yStride > 0;
+        return (decoded || (data && !data->empty())) && width > 0 && height > 0 && yStride > 0;
     }
+};
+
+// Copies sent to the look-ahead and presentation queues share the exact
+// surface lease. Only the render thread reads or updates the fence points.
+// Releasing the last lease also retires both dependencies, even for dropped
+// frames and when interpolation is toggled during playback.
+struct DecodedSurface {
+    explicit DecodedSurface(AVFrame* retained) noexcept : frame(retained) {}
+    ~DecodedSurface() { av_frame_free(&frame); }
+    DecodedSurface(const DecodedSurface&) = delete;
+    DecodedSurface& operator=(const DecodedSurface&) = delete;
+
+    AVFrame* frame;
+    GpuFencePoint graphics;
+    GpuFencePoint preprocess;
 };
 
 // A decoded video frame: a CPU-side buffer, a zero-copy D3D12 hardware
@@ -87,8 +104,7 @@ struct NativeVideoFrame {
     int height = 0;
     int stride = 0;  // bytes per row, == width * 4 for tight BGRA
     std::shared_ptr<const std::vector<uint8_t>> bgra;
-    // Raw 10-bit YUV for the DV software path (reshaped on the GPU).
-    // Mutually exclusive with bgra in the DV path.
+    // Mutually exclusive with bgra. Conversion to RGB happens on the GPU.
     NativeYuvPlanes yuv;
     // Experimental Dolby Vision Profile 7 enhancement/FEL layer, packed as a
     // second P010 texture and sampled by the renderer as an overlay.
@@ -105,6 +121,7 @@ struct NativeVideoFrame {
     Microsoft::WRL::ComPtr<ID3D12Fence> d3d12ReadyFence;
     uint64_t d3d12ReadyFenceValue = 0;
     AVPixelFormat softwareFormat = AV_PIX_FMT_NONE;
+    AVChromaLocation chromaLocation = AVCHROMA_LOC_UNSPECIFIED;
     anvil::playback::VideoColorMetadata color;
     std::shared_ptr<const std::vector<std::uint8_t>> hdr10PlusPayload;
     // Parsed SMPTE ST 2094-40 metadata used for app-side per-frame tone mapping
@@ -126,7 +143,7 @@ struct NativeVideoFrame {
     std::wstring subtitleText;
     std::vector<NativeSubtitleBitmap> subtitleBitmaps;
     bool subtitlesPrepared = false;
-    std::shared_ptr<AVFrame> hardwareFrameRef;
+    std::shared_ptr<DecodedSurface> hardwareFrameRef;
     std::chrono::milliseconds pts{0};
     UINT32 frameRateNumerator = 0;
     UINT32 frameRateDenominator = 1;
@@ -260,6 +277,7 @@ public:
     bool Seek(std::chrono::milliseconds position);
     void SetPaused(bool paused, std::chrono::milliseconds position);
     void SetFrameGraphInputCallback(FrameGraphInputCallback callback);
+    void SetInterpolationRequested(bool enabled) { interpolationRequested_.store(enabled); }
 
     bool IsRunning() const {
         return running_.load();
@@ -279,21 +297,16 @@ public:
 
     bool LatestFrame(NativeVideoFrame& frame) const;
 
-    // Visit without copying heavyweight frame ownership into a window-thread
-    // local.  The callback must be short and must not call back into this
-    // decoder; render-mailbox submission and held-frame copying satisfy that
-    // contract.
+    // A frame-ready message is acknowledged before this call. Queue contention
+    // must not discard it. Keep the snapshot alive through the callback without
+    // holding the decode queue lock while submitting work to the renderer.
     template <typename Visitor>
     bool VisitLatestFrame(Visitor&& visitor) const {
-        std::unique_lock lock(mutex_, std::try_to_lock);
-        if (!lock.owns_lock() || !latestFrame_.HasContent()) {
+        const auto frame = publishedFrame_.load(std::memory_order_acquire);
+        if (!frame || (frame->timelineSerial != 0 && frame->timelineSerial != CurrentTimelineSerial())) {
             return false;
         }
-        const uint64_t activeSerial = CurrentTimelineSerial();
-        if (latestFrame_.timelineSerial != 0 && latestFrame_.timelineSerial != activeSerial) {
-            return false;
-        }
-        visitor(static_cast<const NativeVideoFrame&>(latestFrame_));
+        visitor(*frame);
         return true;
     }
 
@@ -573,6 +586,9 @@ private:
     bool hardwareFormatLogged_ = false;
     bool zeroCopyFallbackLogged_ = false;
     bool firstDecodedFrameLogged_ = false;
+    bool softwareYuvLogged_ = false;
+    std::atomic<bool> interpolationRequested_{false};
+    AVChromaLocation streamChromaLocation_ = AVCHROMA_LOC_UNSPECIFIED;
     bool firstHardwareFrameLogged_ = false;
     bool firstCpuTransferFrameLogged_ = false;
     int receiveEagainLogCount_ = 0;
@@ -660,7 +676,20 @@ private:
     std::condition_variable frameQueueCv_;
     mutable std::mutex frameGraphCallbackMutex_;
     FrameGraphInputCallback frameGraphInputCallback_;
-    NativeVideoFrame latestFrame_;
+    // Writers hold mutex_. The queue can inspect the same immutable frame
+    // without atomic loads during capacity and scheduling checks.
+    std::shared_ptr<const NativeVideoFrame> latestFrame_;
+    std::atomic<std::shared_ptr<const NativeVideoFrame>> publishedFrame_;
+    const NativeVideoFrame& LatestFrameLocked() const {
+        static const NativeVideoFrame empty;
+        return latestFrame_ ? *latestFrame_ : empty;
+    }
+    std::shared_ptr<const NativeVideoFrame> ReplaceLatestLocked(std::shared_ptr<const NativeVideoFrame> next) {
+        auto retired = std::move(latestFrame_);
+        latestFrame_ = std::move(next);
+        publishedFrame_.store(latestFrame_, std::memory_order_release);
+        return retired;
+    }
     std::deque<NativeVideoFrame> frameQueue_;
     std::vector<std::shared_ptr<std::vector<uint8_t>>> reusableBgraBuffers_;
     NativeVideoQueueStats stats_;
@@ -701,6 +730,7 @@ private:
     // all scheduling/seek-recovery state remain protected by mutex_.
     std::mutex schedulerMutex_;
     std::condition_variable schedulerCv_;
+    HANDLE schedulerWakeEvent_ = nullptr;
     bool schedulerWakeRequested_ = false;
     std::thread schedulerThread_;
     std::thread decodeThread_;

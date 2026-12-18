@@ -498,69 +498,13 @@ void SaveVideoDwordSetting(const wchar_t* name, const int setting) {
     RegCloseKey(key);
 }
 
-bool ResolveWindowDisplayTarget(HWND window,
-                                LUID& adapterId,
-                                UINT32& targetId,
-                                bool& hdrSupported,
-                                bool& hdrEnabled) {
-    MONITORINFOEXW monitor{};
-    monitor.cbSize = sizeof(monitor);
-    if (!window || !GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) {
-        return false;
-    }
-
-    UINT32 pathCount = 0;
-    UINT32 modeCount = 0;
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS) {
-        return false;
-    }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,
-                           &pathCount,
-                           paths.data(),
-                           &modeCount,
-                           modes.data(),
-                           nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-
-    for (UINT32 index = 0; index < pathCount; ++index) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
-        source.header.size = sizeof(source);
-        source.header.adapterId = paths[index].sourceInfo.adapterId;
-        source.header.id = paths[index].sourceInfo.id;
-        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS ||
-            _wcsicmp(source.viewGdiDeviceName, monitor.szDevice) != 0) {
-            continue;
-        }
-
-        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
-        color.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
-        color.header.size = sizeof(color);
-        color.header.adapterId = paths[index].targetInfo.adapterId;
-        color.header.id = paths[index].targetInfo.id;
-        if (DisplayConfigGetDeviceInfo(&color.header) != ERROR_SUCCESS) {
-            return false;
-        }
-        adapterId = color.header.adapterId;
-        targetId = color.header.id;
-        hdrSupported = color.advancedColorSupported != 0;
-        hdrEnabled = color.advancedColorEnabled != 0;
-        return true;
-    }
-    return false;
-}
-
-bool SetDisplayHdrState(const LUID adapterId, const UINT32 targetId, const bool enabled) {
-    DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE state{};
-    state.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
-    state.header.size = sizeof(state);
-    state.header.adapterId = adapterId;
-    state.header.id = targetId;
-    state.enableAdvancedColor = enabled ? 1u : 0u;
-    return DisplayConfigSetDeviceInfo(&state.header) == ERROR_SUCCESS;
+std::wstring DisplayHdrLog(const DisplayHdrChange& change, bool restoring) {
+    return std::wstring(L"auto display format ") + (restoring ? L"restore" : L"switch") +
+           L" adapter=" + std::to_wstring(change.target.adapterId.HighPart) + L":" +
+           std::to_wstring(change.target.adapterId.LowPart) +
+           L" target=" + std::to_wstring(change.target.targetId) +
+           L" windows_hdr=" + (change.enabled ? L"on" : L"off") +
+           L" result=" + (change.confirmed ? L"ok" : change.accepted ? L"timeout" : L"failed");
 }
 
 }  // namespace
@@ -882,13 +826,56 @@ bool MainWindow::TryCreateWebUi() {
     return true;
 }
 
-std::wstring MainWindow::BuildWebUiStateJson() const {
+std::wstring MainWindow::BuildWebUiStateJson(const bool force) const {
     const auto snapshot = controller_.Snapshot();
+    long long positionMs = std::max<long long>(0, snapshot.position.count());
+    const long long durationMs = snapshot.media.has_value() ? std::max<long long>(0, snapshot.media->duration.count()) : 0;
+    long long bufferedEndMs = positionMs;
+    bool buffering = false;
+    uint64_t networkBytesPerSecond = 0;
+    if (backend_ == PlaybackBackend::NativeFfmpegD3D12 &&
+        nativeVideoDecoder_ &&
+        snapshot.media.has_value()) {
+        const auto stats = nativeVideoDecoder_->Stats();
+        buffering = stats.buffering;
+        networkBytesPerSecond = stats.networkBytesPerSecond;
+        if (buffering && durationMs > 0) {
+            positionMs = std::clamp<long long>(stats.clockPosition.count(), 0, durationMs);
+            bufferedEndMs = positionMs;
+        }
+        if (durationMs > 0 &&
+            (stats.queueDepth > 0 || stats.packetQueueDepth > 0) &&
+            stats.bufferedEnd.count() > positionMs) {
+            bufferedEndMs = std::clamp<long long>(stats.bufferedEnd.count(), positionMs, durationMs);
+        }
+    }
+    const auto appendProgress = [&](std::wostringstream& json) {
+        json << L"\"positionMs\":" << positionMs << L","
+             << L"\"durationMs\":" << durationMs << L","
+             << L"\"bufferedEndMs\":" << bufferedEndMs << L","
+             << L"\"buffering\":" << (buffering ? L"true" : L"false") << L","
+             << L"\"networkKbps\":" << (networkBytesPerSecond / 1024);
+    };
+    // Timer ticks usually change only the playhead and buffer. Commands and
+    // playback transitions still publish the complete snapshot immediately.
+    const auto now = std::chrono::steady_clock::now();
+    if (!force && snapshot.media && snapshot.media->path == lastWebUiMediaPath_ &&
+        snapshot.state == lastWebUiPlaybackState_ &&
+        now - lastWebUiFullStateAt_ < std::chrono::seconds{1}) {
+        std::wostringstream progress;
+        progress << L"{\"type\":\"playbackProgress\",\"progress\":{";
+        appendProgress(progress);
+        progress << L"}}";
+        return progress.str();
+    }
+    lastWebUiFullStateAt_ = now;
+    lastWebUiMediaPath_ = snapshot.media ? snapshot.media->path : std::filesystem::path{};
+    lastWebUiPlaybackState_ = snapshot.state;
+
     const auto settings = controller_.Settings();
-    const auto capabilities = anvil::playback::CapabilityDetector::CollectBasic();
     const int detectedDisplayPeakNits = d3dRenderer_
                                             ? d3dRenderer_->DetectedDisplayPeakNits()
-                                            : std::max(0, capabilities.display.reportedPeakBrightnessNits);
+                                            : std::max(0, anvil::playback::CapabilityDetector::CollectBasic().display.reportedPeakBrightnessNits);
     const int effectiveDisplayPeakNits = settings.video.displayPeakBrightnessNits > 0
                                              ? settings.video.displayPeakBrightnessNits
                                              : (detectedDisplayPeakNits > 0 ? detectedDisplayPeakNits : 1000);
@@ -899,11 +886,6 @@ std::wstring MainWindow::BuildWebUiStateJson() const {
     }
 
     const std::wstring mediaName = snapshot.media.has_value() ? snapshot.media->displayName : L"No media loaded";
-    long long positionMs = std::max<long long>(0, snapshot.position.count());
-    const long long durationMs = snapshot.media.has_value() ? std::max<long long>(0, snapshot.media->duration.count()) : 0;
-    long long bufferedEndMs = positionMs;
-    bool buffering = false;
-    uint64_t networkBytesPerSecond = 0;
     const VideoRenderStats rendererStats = d3dRenderer_
         ? d3dRenderer_->TakeRenderStats()
         : VideoRenderStats{};
@@ -934,27 +916,12 @@ std::wstring MainWindow::BuildWebUiStateJson() const {
             interpolationUiSampleStartedAt_ = interpolationSampleNow;
         }
     }
-    if (backend_ == PlaybackBackend::NativeFfmpegD3D12 &&
-        nativeVideoDecoder_ &&
-        snapshot.media.has_value()) {
-        const auto stats = nativeVideoDecoder_->Stats();
-        buffering = stats.buffering;
-        networkBytesPerSecond = stats.networkBytesPerSecond;
-        if (buffering && durationMs > 0) {
-            positionMs = std::clamp<long long>(stats.clockPosition.count(), 0, durationMs);
-            bufferedEndMs = positionMs;
-        }
-        if (durationMs > 0 &&
-            (stats.queueDepth > 0 || stats.packetQueueDepth > 0) &&
-            stats.bufferedEnd.count() > positionMs) {
-            bufferedEndMs = std::clamp<long long>(stats.bufferedEnd.count(), positionMs, durationMs);
-        }
-    }
-    const bool windowsHdrEnabled = anvil::playback::CapabilityDetector::IsHdrEnabledNow();
-    const bool hdrAvailable = CurrentMediaHasHdrControls();
+    const bool windowsHdrEnabled = WindowHdrEnabled();
+    const bool hdrAvailable = windowsHdrEnabled && MediaHasHdrSignal(snapshot.media);
     const bool dolbyVisionMedia = MediaIsDolbyVision(snapshot.media);
-    const bool cmv4Available = CurrentMediaHasCmv4Control();
-    const bool cmv4Enabled = CurrentCmv4ControlEnabled(settings) && settings.video.dolbyVisionCmv4Approx;
+    const bool cmv4Available = !settings.video.dolbyVisionSystemPipelineExperimental &&
+                               dolbyVisionMedia && !systemDolbyVisionPlayer_.IsActive();
+    const bool cmv4Enabled = cmv4Available && settings.video.dolbyVisionCmv4Approx;
     const bool hdrToneCurveAvailable = HdrToneCurveAvailable(settings);
     const bool hasVideo = snapshot.media.has_value() && snapshot.media->hasVideo;
     const bool hasAudio = snapshot.media.has_value() && snapshot.media->hasAudio;
@@ -988,16 +955,14 @@ std::wstring MainWindow::BuildWebUiStateJson() const {
     json << L"\"hasMedia\":" << (snapshot.media.has_value() ? L"true" : L"false") << L",";
     json << L"\"hasVideo\":" << (hasVideo ? L"true" : L"false") << L",";
     json << L"\"hasAudio\":" << (hasAudio ? L"true" : L"false") << L",";
-    json << L"\"positionMs\":" << positionMs << L",";
-    json << L"\"durationMs\":" << durationMs << L",";
-    json << L"\"bufferedEndMs\":" << bufferedEndMs << L",";
-    json << L"\"buffering\":" << (buffering ? L"true" : L"false") << L",";
-    json << L"\"networkKbps\":" << (networkBytesPerSecond / 1024) << L",";
+    appendProgress(json);
+    json << L",";
     json << L"\"volume\":" << std::fixed << std::setprecision(3) << std::clamp(snapshot.volume, 0.0, 1.0) << L",";
     json << L"\"runtimeLabel\":\"" << JsonEscape(RuntimeShortLabel()) << L"\",";
     json << L"\"backendLabel\":\"" << JsonEscape(RuntimeLabel()) << L"\",";
     json << L"\"sidebarCollapsed\":" << (inspectorCollapsed_ ? L"true" : L"false") << L",";
     json << L"\"fullscreen\":" << (fullscreen_ ? L"true" : L"false") << L",";
+    json << L"\"switchingFullscreen\":" << (fullscreenChangeAt_ ? L"true" : L"false") << L",";
     json << L"\"customTitleBar\":true,";
     json << L"\"hardwareDecodeEnabled\":"
          << (settings.video.hardwareDecode !=
@@ -1024,7 +989,7 @@ std::wstring MainWindow::BuildWebUiStateJson() const {
     json << L"\"fullscreenTransportVisible\":"
          << ((!fullscreen_ || fullscreenTransportTarget_ > 0.0 || draggingProgress_ || draggingVolume_) ? L"true" : L"false")
          << L",";
-    json << L"\"subtitleMenuOpen\":" << ((subtitleMenuTarget_ > 0.0 || subtitleMenuAmount_ > 0.01) ? L"true" : L"false") << L",";
+    json << L"\"subtitleMenuOpen\":" << (subtitleMenuTarget_ > 0.0 ? L"true" : L"false") << L",";
     json << L"\"inspectorTab\":\"" << InspectorTabName(inspectorTab_) << L"\",";
     json << L"\"hdrAvailable\":" << (hdrAvailable ? L"true" : L"false") << L",";
     json << L"\"hdrOutput\":" << (settings.video.dolbyVisionHdrOutput ? L"true" : L"false") << L",";
@@ -1117,13 +1082,20 @@ void MainWindow::PostWebUiState(const bool force) const {
             return;
         }
         lastWebUiStatePostedAt_ = now;
-        webUiHost_->PostJson(BuildWebUiStateJson());
+        webUiHost_->PostJson(BuildWebUiStateJson(force));
     }
 }
 
+void MainWindow::DeliverPlaybackQueue(const std::wstring& json) {
+    libraryPlaybackTitle_ = ReadJsonString(json, L"title").value_or(L"");
+    if (webUiActive_ && webUiHost_ && webUiHost_->Ready()) webUiHost_->PostJson(json);
+}
+
 void MainWindow::HandleWebUiMessage(const std::wstring_view message) {
-    if (MessageContains(message, L"\"command\":\"localPlaybackProgress\"")) {
-        if (localPlaybackProgressRelay_) localPlaybackProgressRelay_(std::wstring(message));
+    if (MessageContains(message, L"\"command\":\"localPlaybackProgress\"") ||
+        MessageContains(message, L"\"command\":\"requestPlaybackQueue\"") ||
+        MessageContains(message, L"\"command\":\"playQueueItem\"")) {
+        if (playerMessageRelay_) playerMessageRelay_(std::wstring(message));
         return;
     }
     if (MessageContains(message, L"\"type\":\"requestState\"")) {
@@ -1246,6 +1218,7 @@ void MainWindow::HandleWebUiMessage(const std::wstring_view message) {
         UpdateVideoHost();
     } else if (MessageContains(message, L"\"command\":\"showFullscreenTransport\"")) {
         ShowFullscreenTransport(L"web_ui_activation");
+        return;
     } else if (MessageContains(message, L"\"command\":\"subtitleGeometry\"")) {
         const double scale = std::clamp(ReadJsonNumber(message, L"scale").value_or(1.0), 0.25, 4.0);
         const auto scaled = [scale](const std::optional<double>& value) {
@@ -1274,9 +1247,9 @@ void MainWindow::HandleWebUiMessage(const std::wstring_view message) {
             webUiSubtitleGeometryValid_ = true;
             MarkLayoutDirty();
             EnsureLayout();
-            UpdateVideoHost();
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
+        return;
     } else if (MessageContains(message, L"\"command\":\"transportGeometry\"")) {
         const double scale = std::clamp(ReadJsonNumber(message, L"scale").value_or(1.0), 0.25, 4.0);
         const auto scaled = [scale](const std::optional<double>& value) {
@@ -1295,9 +1268,9 @@ void MainWindow::HandleWebUiMessage(const std::wstring_view message) {
             webUiTransportGeometryValid_ = true;
             MarkLayoutDirty();
             EnsureLayout();
-            UpdateVideoHost();
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
+        return;
     } else if (MessageContains(message, L"\"command\":\"videoGeometry\"")) {
         const double scale = std::clamp(ReadJsonNumber(message, L"scale").value_or(1.0), 0.25, 4.0);
         const auto scaled = [scale](const std::optional<double>& value) {
@@ -1312,13 +1285,15 @@ void MainWindow::HandleWebUiMessage(const std::wstring_view message) {
             const int y = scaled(top);
             const int w = std::max(1, scaled(width));
             const int h = std::max(1, scaled(height));
-            webUiVideoBounds_ = MakeRect(x, y, x + w, y + h);
+            const RECT next = MakeRect(x, y, x + w, y + h);
+            if (webUiVideoGeometryValid_ && SameRect(webUiVideoBounds_, next)) return;
+            webUiVideoBounds_ = next;
             webUiVideoGeometryValid_ = true;
             MarkLayoutDirty();
             EnsureLayout();
-            UpdateVideoHost();
             InvalidateRect(hwnd_, nullptr, FALSE);
         }
+        return;
     } else if (MessageContains(message, L"\"command\":\"subtitleMenu\"")) {
         ShowSubtitleMenu();
     } else if (MessageContains(message, L"\"command\":\"hideSubtitleMenu\"")) {
@@ -2061,6 +2036,11 @@ LRESULT MainWindow::HandleMessage(const UINT message, const WPARAM wParam, const
         }
         HandleRendererDeviceLost(static_cast<HRESULT>(lParam));
         return 0;
+    case WM_DISPLAYCHANGE:
+        // Let Windows finish rebuilding the active paths. Our own HDR switches
+        // also produce notifications, so only match newly available outputs.
+        if (!closePending_) SetTimer(hwnd_, kDisplayFormatTimer, 350, nullptr);
+        break;
     case WM_DPICHANGED:
         dpi_ = HIWORD(wParam);
         if (auto* suggested = reinterpret_cast<RECT*>(lParam)) {
@@ -2173,6 +2153,17 @@ LRESULT MainWindow::HandleMessage(const UINT message, const WPARAM wParam, const
         }
         return 0;
     case WM_TIMER:
+        if (wParam == kDisplayFormatTimer) {
+            KillTimer(hwnd_, kDisplayFormatTimer);
+            if (!closePending_) {
+                if (automaticDisplaySession_.Active()) {
+                    ApplyAutomaticDisplayFormatForCurrentMedia(true);
+                } else {
+                    RestoreAutomaticDisplayFormat();
+                }
+            }
+            return 0;
+        }
         if (wParam == kUiAnimationTimer) {
             UpdateUiAnimations();
             return 0;
@@ -2237,6 +2228,7 @@ LRESULT MainWindow::HandleMessage(const UINT message, const WPARAM wParam, const
         KillTimer(hwnd_, kVideoPressTimer);
         KillTimer(hwnd_, kScrollbarAutoHideTimer);
         KillTimer(hwnd_, kAsyncCompletionPollTimer);
+        KillTimer(hwnd_, kDisplayFormatTimer);
         RevokeMediaDropTarget();
         DragAcceptFiles(hwnd_, FALSE);
         if (hdrToneCurveWindow_) {
@@ -2629,6 +2621,7 @@ void MainWindow::FailPlaybackRuntime(const std::wstring& message) {
     }
     StopRuntimeAsync(true);
     controller_.SetError(message);
+    RestoreAutomaticDisplayFormat();
     SetPlaybackTimer(false);
     ResetNativeBufferingWatchdog();
     MarkLayoutDirty();
@@ -2690,13 +2683,6 @@ void MainWindow::SetButtonHoverTarget(const int buttonIndex, const bool hovered)
         return;
     }
 
-    if (UsesGpuFullscreenUiOverlay()) {
-        animation.amount = target;
-        animation.startAmount = target;
-        animation.target = target;
-        InvalidateTransportArea();
-        return;
-    }
 
     animation.startAmount = animation.amount;
     animation.target = target;
@@ -2708,20 +2694,6 @@ void MainWindow::SetButtonHoverTarget(const int buttonIndex, const bool hovered)
 }
 
 void MainWindow::ClearButtonHoverTargets() {
-    if (UsesGpuFullscreenUiOverlay()) {
-        bool changed = false;
-        for (auto& animation : buttonHoverAnimations_) {
-            changed = changed || animation.amount > 0.001 || animation.target > 0.001;
-            animation.amount = 0.0;
-            animation.startAmount = 0.0;
-            animation.target = 0.0;
-        }
-        if (changed) {
-            InvalidateTransportArea();
-        }
-        return;
-    }
-
     bool changed = false;
     const auto now = std::chrono::steady_clock::now();
     for (auto& animation : buttonHoverAnimations_) {
@@ -2754,13 +2726,7 @@ void MainWindow::TriggerButtonPress(const int buttonIndex) {
     }
 
     UiMotionValue& animation = buttonPressAnimations_[slot];
-    if (UsesGpuFullscreenUiOverlay()) {
-        animation = {};
-        return;
-    }
-    animation.amount = 1.0;
-    animation.startAmount = 1.0;
-    animation.target = 0.0;
+    animation.startAmount = animation.amount;
     animation.startedAt = std::chrono::steady_clock::now();
     StartUiAnimationTimer();
     InvalidateTransportArea();
@@ -2790,13 +2756,6 @@ void MainWindow::SetVolumeSliderHover(const bool hovered) {
     }
 
     volumeSliderHovered_ = hovered;
-    if (UsesGpuFullscreenUiOverlay()) {
-        volumeHoverAmount_ = hovered ? 1.0 : 0.0;
-        volumeHoverStartAmount_ = volumeHoverAmount_;
-        volumeHoverTarget_ = volumeHoverAmount_;
-        InvalidateTransportArea();
-        return;
-    }
     volumeHoverStartAmount_ = volumeHoverAmount_;
     volumeHoverTarget_ = hovered ? 1.0 : 0.0;
     volumeHoverAnimationStartedAt_ = std::chrono::steady_clock::now();
@@ -2814,6 +2773,7 @@ void MainWindow::UpdateUiAnimations() {
     const double previousProgressHoverAmount = progressHoverAmount_;
     const double previousFullscreenTransportAmount = fullscreenTransportAmount_;
     const double previousSubtitleMenuAmount = subtitleMenuAmount_;
+    const double previousSubtitleContentAmount = subtitleContentAmount_;
     const double previousVolumeHoverAmount = volumeHoverAmount_;
     bool sidebarComplete = true;
     bool hoverComplete = true;
@@ -2842,7 +2802,7 @@ void MainWindow::UpdateUiAnimations() {
                                                fullscreenTransportAnimationStartedAt_,
                                                kFullscreenTransportAnimationDuration,
                                                now,
-                                               MotionCurve::Fluid,
+                                               fullscreenTransportTarget_ > 0.0 ? MotionCurve::Fluid : MotionCurve::EaseIn,
                                                fullscreenTransportComplete);
     const auto subtitleMenuDuration = webUiActive_
                                           ? (subtitleMenuTarget_ > subtitleMenuStartAmount_
@@ -2860,6 +2820,26 @@ void MainWindow::UpdateUiAnimations() {
                                         now,
                                         subtitleMenuCurve,
                                         subtitleMenuComplete);
+    const auto menuElapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - subtitleMenuAnimationStartedAt_);
+    const bool menuOpening = subtitleMenuTarget_ > 0.0;
+    subtitleContentAmount_ = SubtitleContentAmount(menuElapsed, menuOpening, subtitleContentStartAmount_);
+    bool subtitleContentComplete = !menuOpening || menuElapsed >= kSubtitleContentDelay + kSubtitleContentInDuration;
+    if (menuOpening && subtitlePageFade_.startedAt != std::chrono::steady_clock::time_point{}) {
+        bool pageComplete = false;
+        UpdateMotionValue(subtitlePageFade_, pendingSubtitlePage_ ? kSubtitlePageOutDuration : kSubtitlePageInDuration,
+                          now, MotionCurve::Fluid, pageComplete);
+        subtitleContentAmount_ *= subtitlePageFade_.amount;
+        if (pageComplete && pendingSubtitlePage_) {
+            // Swap the GPU menu bitmap only after the previous page is transparent.
+            SelectSubtitlePage(*pendingSubtitlePage_);
+            pendingSubtitlePage_.reset();
+            subtitlePageFade_ = {0.0, 0.0, 1.0, now};
+            pageComplete = false;
+        } else if (pageComplete) {
+            subtitlePageFade_.startedAt = {};
+        }
+        subtitleContentComplete = subtitleContentComplete && pageComplete;
+    }
     volumeHoverAmount_ = AnimatedValue(volumeHoverStartAmount_,
                                        volumeHoverTarget_,
                                        volumeHoverAnimationStartedAt_,
@@ -2886,7 +2866,10 @@ void MainWindow::UpdateUiAnimations() {
         volumeHoverAmount_ = volumeHoverTarget_;
     }
 
-    bool commandAnimationValueChanged = false;
+    bool playPauseComplete = true;
+    bool commandAnimationValueChanged = UpdateMotionValue(playPauseMotion_, kButtonPressAnimationDuration,
+                                                         now, MotionCurve::Fluid, playPauseComplete);
+    commandAnimationsComplete = playPauseComplete;
     for (auto& animation : buttonHoverAnimations_) {
         bool complete = true;
         commandAnimationValueChanged =
@@ -2897,7 +2880,7 @@ void MainWindow::UpdateUiAnimations() {
     for (auto& animation : buttonPressAnimations_) {
         bool complete = true;
         commandAnimationValueChanged =
-            UpdateMotionValue(animation, kButtonPressAnimationDuration, now, MotionCurve::Press, complete) ||
+            UpdateButtonPress(animation, now, complete) ||
             commandAnimationValueChanged;
         commandAnimationsComplete = commandAnimationsComplete && complete;
     }
@@ -2911,7 +2894,7 @@ void MainWindow::UpdateUiAnimations() {
     const bool scrollbarFadeActive = ScrollbarFadeActive(now);
 
     if (sidebarValueChanged ||
-        fullscreenTransportValueChanged ||
+        (fullscreenTransportValueChanged && (!gpuFullscreenUiOverlay || fullscreenTransportComplete)) ||
         (subtitleMenuValueChanged && (!gpuFullscreenUiOverlay || subtitleMenuComplete))) {
         MarkLayoutDirty();
         EnsureLayout();
@@ -2934,18 +2917,26 @@ void MainWindow::UpdateUiAnimations() {
         return MakeRect(centerX - width / 2, centerY - topOffset, centerX + width / 2, centerY + bottomOffset);
     };
 
-    if (hoverValueChanged) {
+    if (hoverValueChanged || volumeHoverValueChanged || commandAnimationValueChanged) {
         InvalidateTransportArea();
+        if (!gpuFullscreenUiOverlay) {
+            InvalidateFullscreenOverlay();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
     }
-    if (volumeHoverValueChanged || commandAnimationValueChanged) {
-        InvalidateTransportArea();
-        InvalidateFullscreenOverlay();
-        InvalidateRect(hwnd_, nullptr, FALSE);
+    if (fullscreenTransportValueChanged || (fullscreenTransportComplete && previousFullscreenTransportAmount != fullscreenTransportAmount_)) {
+        if (gpuFullscreenUiOverlay && d3dRenderer_) {
+            if (fullscreenTransportAmount_ <= 0.001 || !gpuFullscreenUiOverlayActive_) {
+                QueueGpuFullscreenUiOverlay(true);
+            } else {
+                // Reuse the resident transport texture for the whole fade.
+                d3dRenderer_->SetUiOverlayOpacity(static_cast<float>(fullscreenTransportAmount_));
+            }
+        } else {
+            InvalidateFullscreenOverlay();
+        }
     }
-    if (fullscreenTransportValueChanged) {
-        InvalidateFullscreenOverlay();
-    }
-    if (subtitleMenuValueChanged) {
+    if (subtitleMenuValueChanged || (gpuFullscreenUiOverlay && subtitleContentAmount_ != previousSubtitleContentAmount)) {
         if (gpuFullscreenUiOverlay) {
             UpdateGpuFullscreenSubtitleMenuPresentation();
             if (subtitleMenuComplete && subtitleMenuTarget_ <= 0.001) {
@@ -3004,10 +2995,16 @@ void MainWindow::UpdateUiAnimations() {
         InvalidateVideoSurface();
     }
 
-    if (sidebarComplete &&
+    if (fullscreenChangeAt_ && now >= *fullscreenChangeAt_ && fullscreenTransportComplete && subtitleMenuComplete) {
+        fullscreenChangeAt_.reset();
+        if (!closePending_) ApplyFullscreenChange();
+        return;
+    }
+    if (!fullscreenChangeAt_ && sidebarComplete &&
         hoverComplete &&
         fullscreenTransportComplete &&
         subtitleMenuComplete &&
+        subtitleContentComplete &&
         volumeHoverComplete &&
         commandAnimationsComplete &&
         !scrollbarFadeActive) {
@@ -3020,12 +3017,14 @@ void MainWindow::UpdateUiAnimations() {
 void MainWindow::SetSubtitleMenuTarget(const bool visible) {
     const RECT oldMenu = subtitleMenu_;
     const double target = visible ? 1.0 : 0.0;
-    if (std::abs(subtitleMenuTarget_ - target) < 0.001 &&
-        std::abs(subtitleMenuAmount_ - target) < 0.001) {
+    if (std::abs(subtitleMenuTarget_ - target) < 0.001) {
         return;
     }
 
+    pendingSubtitlePage_.reset();
+    subtitlePageFade_ = {1.0, 1.0, 1.0};
     subtitleMenuOpen_ = visible || subtitleMenuAmount_ > 0.001;
+    subtitleContentStartAmount_ = subtitleContentAmount_;
     if (UsesGpuFullscreenUiOverlay()) {
         subtitleMenuStartAmount_ = subtitleMenuAmount_;
         subtitleMenuTarget_ = target;
@@ -3106,13 +3105,6 @@ void MainWindow::SetProgressHover(const bool hovered) {
     }
 
     progressHovered_ = hovered;
-    if (UsesGpuFullscreenUiOverlay()) {
-        progressHoverAmount_ = hovered ? 1.0 : 0.0;
-        progressHoverStartAmount_ = progressHoverAmount_;
-        progressHoverTarget_ = progressHoverAmount_;
-        InvalidateTransportArea();
-        return;
-    }
     progressHoverStartAmount_ = progressHoverAmount_;
     progressHoverTarget_ = hovered ? 1.0 : 0.0;
     progressHoverAnimationStartedAt_ = std::chrono::steady_clock::now();
@@ -3295,28 +3287,9 @@ void MainWindow::HideFullscreenTransportIfIdle() {
 }
 
 void MainWindow::SetFullscreenTransportTarget(const bool visible) {
-    fullscreenTransportVisible_ = visible;
+    if (visible && fullscreenChangeAt_) return;
     const double target = visible ? 1.0 : 0.0;
-    if (std::abs(fullscreenTransportTarget_ - target) < 0.001 &&
-        (!UsesGpuFullscreenUiOverlay() || std::abs(fullscreenTransportAmount_ - target) < 0.001)) {
-        return;
-    }
-
-    if (UsesGpuFullscreenUiOverlay()) {
-        fullscreenTransportAmount_ = target;
-        fullscreenTransportStartAmount_ = target;
-        fullscreenTransportTarget_ = target;
-        MarkLayoutDirty();
-        EnsureLayout();
-        UpdateVideoHost();
-        // Visibility transitions must not wait for the next decoded frame. A
-        // stalled stream or a just-paused decoder may not produce one.
-        QueueGpuFullscreenUiOverlay(true);
-        InvalidateFullscreenOverlay();
-        InvalidateRect(hwnd_, nullptr, FALSE);
-        PostWebUiState();
-        return;
-    }
+    if (std::abs(fullscreenTransportTarget_ - target) < 0.001) return;
 
     fullscreenTransportStartAmount_ = fullscreenTransportAmount_;
     fullscreenTransportTarget_ = target;
@@ -3424,7 +3397,7 @@ void MainWindow::OnPlaybackTimerTick() {
     {
         auto settings = controller_.Settings();
         if (settings.video.displayMetadataPassthrough &&
-            anvil::playback::CapabilityDetector::IsHdrEnabledNow() &&
+            WindowHdrEnabled() &&
             !settings.video.dolbyVisionHdrOutput) {
             settings.video.dolbyVisionHdrOutput = true;
             controller_.ApplySettings(settings);
@@ -3564,7 +3537,10 @@ void MainWindow::OnPlaybackTimerTick() {
             PostWebUiState(false);
             return;
         }
-        RestoreAutomaticDisplayFormat();
+        if (automaticDisplaySession_.Active() &&
+            (snapshot.state == PlaybackState::Stopped || snapshot.state == PlaybackState::Error)) {
+            RestoreAutomaticDisplayFormat();
+        }
         // Paused keeps the freeze frame captured by PausePlayback; other
         // stopped states clear the runtime frame as before.
         const bool keepFrame = (snapshot.state == PlaybackState::Paused);
@@ -3627,9 +3603,10 @@ void MainWindow::OnPlaybackTimerTick() {
             const auto stats = nativeVideoDecoder_->Stats();
             MaybeLogNativeSchedulerStats(stats);
             if (webUiActive_ && webUiPlayerRouteActive_) {
-                UpdateVideoHost();
+                UpdateVideoHost(&stats);
+            } else {
+                UpdateBufferingOverlay(&stats);
             }
-            UpdateBufferingOverlay(&stats);
         }
         RenderPlaybackTick(snapshot);
         PostWebUiState(false);
@@ -3692,14 +3669,12 @@ const CapabilityReport& MainWindow::CachedCapabilities() {
     // The cached report is collected asynchronously and can predate a Windows
     // HDR/Dolby Vision desktop-mode transition. Output configuration needs the
     // current Advanced Color state, not the media-open snapshot.
-    cachedCapabilities_.display.hdrEnabled =
-        anvil::playback::CapabilityDetector::IsHdrEnabledNow();
+    cachedCapabilities_.display.hdrEnabled = WindowHdrEnabled();
     return cachedCapabilities_;
 }
 
 bool MainWindow::CurrentMediaHasHdrControls() const {
-    return anvil::playback::CapabilityDetector::IsHdrEnabledNow() &&
-           MediaHasHdrSignal(controller_.Snapshot().media);
+    return MediaHasHdrSignal(controller_.Snapshot().media) && WindowHdrEnabled();
 }
 
 bool MainWindow::CurrentMediaIsHdr10Plus() const {
@@ -3871,7 +3846,7 @@ void MainWindow::ApplyDefaultHdrControlsForCurrentMedia() {
     }
 
     auto settings = controller_.Settings();
-    const bool windowsHdrEnabled = anvil::playback::CapabilityDetector::IsHdrEnabledNow();
+    const bool windowsHdrEnabled = WindowHdrEnabled();
     const bool hdrSignalPresent = MediaHasHdrSignal(snapshot.media);
     const bool hdrControlVisible = windowsHdrEnabled && hdrSignalPresent;
     const bool defaultHdrOutput = hdrControlVisible &&
@@ -3946,83 +3921,53 @@ void MainWindow::ApplyWindowChrome() const {
     UpdateFramelessWindowRegion(hwnd_, dpi_, fullscreen_);
 }
 
-bool MainWindow::ApplyAutomaticDisplayFormatForCurrentMedia() {
-    auto settings = controller_.Settings();
+bool MainWindow::WindowHdrEnabled() const {
+    // An HDR desktop on another monitor must not enable HDR output on an SDR screen.
+    if (hwnd_) return WindowDisplayHdrActive(hwnd_).value_or(false);
+    return anvil::playback::CapabilityDetector::IsHdrEnabledNow();
+}
+
+void MainWindow::ApplyDisplayHdrChanges(std::vector<DisplayHdrChange>& changes, bool restoring) const {
+    WriteDisplayHdrChanges(changes, restoring);
+    for (const auto& change : changes) {
+        LogApp(change.confirmed ? LogLevel::Info : LogLevel::Warning, DisplayHdrLog(change, restoring));
+    }
+}
+
+void MainWindow::ApplyAutomaticDisplayFormatForCurrentMedia(bool newDisplaysOnly) {
     const auto snapshot = controller_.Snapshot();
-    if (!settings.video.autoDisplayFormat || !snapshot.media.has_value() || !snapshot.media->hasVideo) {
-        return true;
-    }
-
-    LUID adapterId{};
-    UINT32 targetId = 0;
-    bool hdrSupported = false;
-    bool hdrEnabled = false;
-    if (!ResolveWindowDisplayTarget(hwnd_, adapterId, targetId, hdrSupported, hdrEnabled)) {
-        LogApp(LogLevel::Warning, L"auto display format unavailable reason=display_target_not_found");
-        return false;
-    }
-
-    const bool sameTarget = automaticDisplayLeaseActive_ &&
-                            automaticDisplayAdapterId_.HighPart == adapterId.HighPart &&
-                            automaticDisplayAdapterId_.LowPart == adapterId.LowPart &&
-                            automaticDisplayTargetId_ == targetId;
-    if (automaticDisplayLeaseActive_ && !sameTarget) {
+    if (newDisplaysOnly && (!snapshot.media || snapshot.state == PlaybackState::Stopped ||
+                            snapshot.state == PlaybackState::Error)) return;
+    if (!controller_.Settings().video.autoDisplayFormat || !snapshot.media || !snapshot.media->hasVideo) {
         RestoreAutomaticDisplayFormat();
-    }
-    if (!automaticDisplayLeaseActive_) {
-        automaticDisplayLeaseActive_ = true;
-        automaticDisplayAdapterId_ = adapterId;
-        automaticDisplayTargetId_ = targetId;
-        automaticDisplayOriginalHdrEnabled_ = hdrEnabled;
-        automaticDisplayChanged_ = false;
+        return;
     }
 
-    const bool wantsHdr = MediaHasHdrSignal(snapshot.media) && hdrSupported;
-    if (hdrEnabled != wantsHdr) {
-        if (!SetDisplayHdrState(adapterId, targetId, wantsHdr)) {
-            LogApp(LogLevel::Warning,
-                   L"auto display format switch failed target=" + std::wstring(wantsHdr ? L"hdr" : L"sdr"));
-            return false;
-        }
-        automaticDisplayChanged_ = true;
-        for (int attempt = 0; attempt < 20; ++attempt) {
-            Sleep(100);
-            bool currentSupported = false;
-            bool currentEnabled = false;
-            LUID currentAdapter{};
-            UINT32 currentTarget = 0;
-            if (ResolveWindowDisplayTarget(hwnd_, currentAdapter, currentTarget, currentSupported, currentEnabled) &&
-                currentEnabled == wantsHdr) {
-                hdrEnabled = currentEnabled;
-                break;
-            }
-        }
+    auto displays = ActiveDisplayHdrStates();
+    if (displays.empty()) {
+        LogApp(LogLevel::Warning, L"auto display format unavailable reason=display_target_not_found");
+        return;
     }
-
-    cachedCapabilities_.display.hdrEnabled = wantsHdr;
+    if (newDisplaysOnly) {
+        std::erase_if(displays, [this](const DisplayHdrState& display) {
+            return !display.supported || automaticDisplaySession_.Tracks(display.target);
+        });
+        if (displays.empty()) return;
+    }
+    automaticDisplaySession_.Match(displays, MediaHasHdrSignal(snapshot.media),
+                                   [this](auto& changes) { ApplyDisplayHdrChanges(changes, false); });
+    cachedCapabilities_.display.hdrEnabled = WindowHdrEnabled();
     LogApp(LogLevel::Info,
            L"auto display format media=" + snapshot.media->hdrFormat +
-               L" windows_hdr=" + std::wstring(wantsHdr ? L"on" : L"off") +
+               L" displays=" + std::to_wstring(displays.size()) +
+               L" windows_hdr=" + (cachedCapabilities_.display.hdrEnabled ? L"on" : L"off") +
                (MediaIsDolbyVision(snapshot.media) && !cachedCapabilities_.display.dolbyVisionSignalAvailable
                     ? L" dolby_vision=fallback_hdr10"
                     : L""));
-    return true;
 }
 
 void MainWindow::RestoreAutomaticDisplayFormat() {
-    if (!automaticDisplayLeaseActive_) {
-        return;
-    }
-    if (automaticDisplayChanged_) {
-        SetDisplayHdrState(automaticDisplayAdapterId_,
-                           automaticDisplayTargetId_,
-                           automaticDisplayOriginalHdrEnabled_);
-        LogApp(LogLevel::Info,
-               L"auto display format restored windows_hdr=" +
-                   std::wstring(automaticDisplayOriginalHdrEnabled_ ? L"on" : L"off"));
-    }
-    automaticDisplayLeaseActive_ = false;
-    automaticDisplayChanged_ = false;
+    automaticDisplaySession_.Restore([this](auto& changes) { ApplyDisplayHdrChanges(changes, true); });
 }
 
 void MainWindow::SetAutomaticDisplayFormat(const bool enabled) {
@@ -4512,7 +4457,7 @@ void MainWindow::FinishRuntimeStopVisuals(const bool clearVideoFrame) {
     } else if (backend_ == PlaybackBackend::NativeFfmpegD3D12) {
         nativeFrameHoldVisible_ = heldNativeFrame_.has_value();
         heldNativeFrameNeedsPresent_ = heldNativeFrame_.has_value() &&
-                                       heldNativeFrame_->HasPixels();
+                                       (heldNativeFrame_->HasPixels() || heldNativeFrame_->HasYuv());
     }
     if (backend_ == PlaybackBackend::NativeFfmpegD3D12 && clearVideoFrame) {
         if (d3dRenderer_) d3dRenderer_->Clear();
@@ -4550,6 +4495,7 @@ void MainWindow::PollPlaybackSupervisorCompletion() {
     const uint64_t failedGeneration = playbackSupervisor_->TakeFailedGeneration();
     if (failedGeneration != 0 && failedGeneration == playbackSupervisor_->CurrentGeneration()) {
         controller_.SetError(L"Open operation failed in the background worker");
+        RestoreAutomaticDisplayFormat();
         LogApp(LogLevel::Error,
                L"open worker exception generation=" + std::to_wstring(failedGeneration));
         InvalidateRect(hwnd_, nullptr, FALSE);
@@ -4682,6 +4628,7 @@ void MainWindow::BeginClose() {
     // remains on screen accepting input.
     ShowWindow(hwnd_, SW_HIDE);
     EnableWindow(hwnd_, FALSE);
+    RestoreAutomaticDisplayFormat();
     DragAcceptFiles(hwnd_, FALSE);
     ClearDeferredRuntimeStart();
     deferredPausedFrameRefresh_ = false;
@@ -4967,6 +4914,8 @@ void MainWindow::RenderHeldNativeFrame(const bool logRepaint) {
             LogApp(LogLevel::Debug,
                    L"repainting cached native frame pixels=" +
                        std::wstring(heldNativeFrame_->HasPixels() ? L"true" : L"false") +
+                       L" yuv=" +
+                       std::wstring(heldNativeFrame_->HasYuv() ? L"true" : L"false") +
                        L" texture=" +
                        std::wstring(heldNativeFrame_->HasD3D12Texture() ? L"true" : L"false"));
         }
@@ -5166,7 +5115,7 @@ bool MainWindow::StartNativeRuntime(const PlaybackSessionSnapshot& snapshot,
         (runtimeSettings.video.autoDisplayFormat ||
          runtimeSettings.video.dolbyVisionSystemPipelineExperimental) &&
         runtimeSettings.video.dolbyVision != anvil::playback::DolbyVisionMode::Off &&
-        anvil::playback::CapabilityDetector::IsHdrEnabledNow() &&
+        WindowHdrEnabled() &&
         capabilities.codecs.dolbyVisionExtensionDetected &&
         capabilities.display.dolbyVisionSignalAvailable &&
         !systemDolbyVisionFallbackForCurrentMedia_;
@@ -5215,7 +5164,7 @@ bool MainWindow::StartNativeRuntime(const PlaybackSessionSnapshot& snapshot,
         systemDolbyVisionFallbackForCurrentMedia_ = true;
         LogApp(LogLevel::Warning,
                L"system dolby vision playback unavailable reason=" +
-                   std::wstring(!anvil::playback::CapabilityDetector::IsHdrEnabledNow()
+                   std::wstring(!WindowHdrEnabled()
                                     ? L"windows_hdr_off"
                                     : L"renderer_extension_not_registered") +
                    L" fallback=ffmpeg_hdr10");
@@ -5295,6 +5244,7 @@ bool MainWindow::StartNativeRuntime(const PlaybackSessionSnapshot& snapshot,
             MediaHasDolbyVisionEnhancementStream(snapshot.media) &&
             settings.video.dolbyVision != anvil::playback::DolbyVisionMode::Off;
         if (nativeVideoDecoder_) {
+            nativeVideoDecoder_->SetInterpolationRequested(settings.video.frameInterpolationEnabled);
             nativeVideoDecoder_->SetFrameGraphInputCallback(
                 d3dRenderer_
                     ? FfmpegVideoDecoder::FrameGraphInputCallback{
@@ -5645,6 +5595,7 @@ void MainWindow::OpenPath(const std::filesystem::path& path, const bool autoplay
         return;
     }
     LogApp(LogLevel::Info, L"open path=" + path.wstring());
+    libraryPlaybackTitle_.clear();
     refreshRateController_.Restore();
     refreshRateSyncEnabled_ = DisplayRefreshRateController::LoadGlobalEnabled();
     refreshRateMaximumMultiple_ = DisplayRefreshRateController::LoadMaximumMultipleEnabled();
@@ -5681,6 +5632,7 @@ void MainWindow::OpenPath(const std::filesystem::path& path, const bool autoplay
     controller_.BeginOpen();
     const uint64_t generation = playbackSupervisor_ ? playbackSupervisor_->Open(path, autoplay) : 0;
     const bool queued = generation != 0;
+    if (!queued) RestoreAutomaticDisplayFormat();
     LogApp(queued ? LogLevel::Info : LogLevel::Error,
            L"open queued=" + std::wstring(queued ? L"true" : L"false") +
                L" generation=" + std::to_wstring(generation) +
@@ -5721,6 +5673,8 @@ void MainWindow::CompleteOpenPath(PlaybackSupervisor::OpenCompletion completion)
         ApplyDefaultHdrControlsForCurrentMedia();
         MarkLayoutDirty();
         EnsureLayout();
+    } else {
+        RestoreAutomaticDisplayFormat();
     }
     if (opened && completion.autoplay) {
         const double startRatio = std::exchange(pendingStartPositionRatio_, 0.0);
@@ -6086,6 +6040,11 @@ void MainWindow::StartPlayback() {
     deferredPausedFrameRefreshForceRestart_ = false;
     const auto before = controller_.Snapshot();
 
+    if (before.media && before.media->hasVideo && controller_.Settings().video.autoDisplayFormat &&
+        !automaticDisplaySession_.Active()) {
+        ApplyAutomaticDisplayFormatForCurrentMedia();
+        ApplyDefaultHdrControlsForCurrentMedia();
+    }
     controller_.Play();
     const auto snapshot = controller_.Snapshot();
     if (fullscreen_ && RefreshRateSyncEffective() && snapshot.media.has_value() && snapshot.media->videoFrameRate > 0.0) {
@@ -6201,7 +6160,7 @@ void MainWindow::PausePlayback() {
         bool hasCpuPixels = false;
         bool pauseFrameSubmitted = false;
         if (nativeVideoDecoder_->VisitLatestFrame([&](const NativeVideoFrame& frame) {
-                hasCpuPixels = frame.HasPixels();
+                hasCpuPixels = frame.HasPixels() || frame.HasYuv();
                 if (!hadHeldFrame) {
                     pauseFrameSubmitted = d3dRenderer_->Render(frame);
                 }
@@ -6336,6 +6295,27 @@ void MainWindow::SeekFromProgress(const int x) {
 }
 
 void MainWindow::ToggleFullscreen() {
+    // Let the old chrome leave before resizing the swap chain. A second
+    // toggle during the fade reverses it without touching the display mode.
+    if (fullscreenChangeAt_) {
+        fullscreenChangeAt_.reset();
+        if (fullscreen_) ShowFullscreenTransport(L"cancel_fullscreen_exit");
+        PostWebUiState();
+        return;
+    }
+    if (!webUiActive_ || (fullscreen_ && fullscreenTransportAmount_ == 0.0 &&
+                           fullscreenTransportTarget_ == 0.0 && !subtitleMenuOpen_)) {
+        ApplyFullscreenChange();
+        return;
+    }
+    fullscreenChangeAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds{180};
+    HideSubtitleMenu();
+    if (fullscreen_) SetFullscreenTransportTarget(false);
+    StartUiAnimationTimer();
+    PostWebUiState();
+}
+
+void MainWindow::ApplyFullscreenChange() {
     if (!fullscreen_) {
         refreshRateSyncUnavailable_ = false;
         const auto snapshot = controller_.Snapshot();
@@ -6371,7 +6351,6 @@ void MainWindow::ToggleFullscreen() {
                      RectWidth(monitorInfo.rcMonitor),
                      RectHeight(monitorInfo.rcMonitor),
                      SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
-        fullscreenTransportVisible_ = false;
         fullscreenTransportAmount_ = 0.0;
         fullscreenTransportStartAmount_ = fullscreenTransportAmount_;
         fullscreenTransportTarget_ = fullscreenTransportAmount_;
@@ -6393,7 +6372,6 @@ void MainWindow::ToggleFullscreen() {
         SetWindowPlacement(hwnd_, &previousPlacement_);
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
         fullscreen_ = false;
-        fullscreenTransportVisible_ = false;
         fullscreenTransportAmount_ = 0.0;
         fullscreenTransportStartAmount_ = 0.0;
         fullscreenTransportTarget_ = 0.0;
@@ -6420,10 +6398,8 @@ void MainWindow::ToggleFullscreen() {
             LogApp(LogLevel::Debug, L"fullscreen_transport paused resize requires frame refresh");
             RefreshPausedNativeFrame(fullscreenSnapshot);
         }
-    } else if (fullscreen_ &&
-               hasLastFullscreenCursorClient_ &&
-               IsFullscreenTransportActivationPoint(lastFullscreenCursorClient_)) {
-        ShowFullscreenTransport(L"enter_fullscreen_activation");
+    } else if (fullscreen_) {
+        ShowFullscreenTransport(L"enter_fullscreen");
     }
     InvalidateRect(hwnd_, nullptr, FALSE);
     PostWebUiState();
@@ -6473,6 +6449,7 @@ void MainWindow::SetFrameInterpolationEnabled(const bool enabled) {
     settings.video.frameInterpolationEnabled = enabled;
     controller_.ApplySettings(settings);
     SaveVideoBooleanSetting(L"FrameInterpolationEnabled", enabled);
+    if (nativeVideoDecoder_) nativeVideoDecoder_->SetInterpolationRequested(enabled);
 
     refreshRateController_.Restore();
     refreshRateSyncUnavailable_ = false;
@@ -6496,10 +6473,9 @@ void MainWindow::SetFrameInterpolationEnabled(const bool enabled) {
         if (requiresPipelineRestart) {
             RequestRuntimeStart(true, true);
         } else {
-            // The decoder always publishes its bounded D3D12 look-ahead feed.
-            // Switching interpolation therefore only changes renderer policy;
-            // original playback and the audio clock remain uninterrupted while
-            // the model compiles in the background.
+            // Hardware look-ahead continues in place. New software frames
+            // switch to the model's RGB input while queued YUV frames drain.
+            // Keep playback and the audio clock running during model setup.
             d3dRenderer_->ConfigureColorPipeline(
                 settings.video, CachedCapabilities().display,
                 snapshot.media->videoColor);

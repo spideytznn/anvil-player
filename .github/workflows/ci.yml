@@ -39,6 +39,23 @@ jobs:
       - name: Set up MSBuild
         uses: microsoft/setup-msbuild@v2
 
+      - name: Restore FFmpeg shared SDK
+        shell: pwsh
+        run: |
+          $name = 'ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+          $release = Invoke-RestMethod 'https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest'
+          $asset = $release.assets | Where-Object name -eq $name
+          if (!$asset.digest) { throw "Missing digest for $name" }
+          $zip = Join-Path $env:RUNNER_TEMP $name
+          Invoke-WebRequest $asset.browser_download_url -OutFile $zip
+          if ("sha256:$((Get-FileHash $zip -Algorithm SHA256).Hash)" -ne $asset.digest) { throw 'FFmpeg checksum mismatch' }
+          $sdk = Join-Path $env:RUNNER_TEMP 'ffmpeg-sdk'
+          Expand-Archive -LiteralPath $zip -DestinationPath $sdk
+          $root = Get-ChildItem $sdk -Directory | Select-Object -First 1
+          foreach ($dir in 'include', 'lib', 'bin') {
+            Copy-Item -LiteralPath (Join-Path $root.FullName $dir) -Destination 'third_party/ffmpeg' -Recurse
+          }
+
       - name: Build x64 Debug solution
         run: msbuild AnvilPlayer.sln /m:1 /p:Configuration=Debug /p:Platform=x64
 

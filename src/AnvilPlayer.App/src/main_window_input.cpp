@@ -419,37 +419,30 @@ void MainWindow::OnLeftButtonDown(const int x, const int y) {
             }
             return;
         }
-        switch (HitSubtitleMenuAction(point)) {
+        switch (const auto action = HitSubtitleMenuAction(point); action) {
         case SubtitleMenuAction::ToggleMenu:
-            HideSubtitleMenu();
+            ShowSubtitleMenu();
             return;
         case SubtitleMenuAction::TabAudio:
-            subtitleMenuPage_ = SubtitleMenuPage::Audio;
-            hoveredSubtitleMenuItem_ = -1;
-            subtitleMenuScrollOffset_ = 0;
-            MarkLayoutDirty();
-            EnsureLayout();
-            InvalidateTransportArea();
-            InvalidateFullscreenOverlay();
-            return;
         case SubtitleMenuAction::TabSubtitles:
-            subtitleMenuPage_ = SubtitleMenuPage::Subtitles;
-            hoveredSubtitleMenuItem_ = -1;
-            subtitleMenuScrollOffset_ = 0;
-            MarkLayoutDirty();
-            EnsureLayout();
-            InvalidateTransportArea();
-            InvalidateFullscreenOverlay();
+        case SubtitleMenuAction::TabDanmaku: {
+            const auto page = action == SubtitleMenuAction::TabAudio ? SubtitleMenuPage::Audio
+                            : action == SubtitleMenuAction::TabSubtitles ? SubtitleMenuPage::Subtitles
+                                                                         : SubtitleMenuPage::Danmaku;
+            if (pendingSubtitlePage_.value_or(subtitleMenuPage_) == page) {
+                return;
+            }
+            if (UsesGpuFullscreenUiOverlay()) {
+                pendingSubtitlePage_ = page == subtitleMenuPage_ ? std::nullopt : std::optional{page};
+                subtitlePageFade_.startAmount = subtitlePageFade_.amount;
+                subtitlePageFade_.target = pendingSubtitlePage_ ? 0.0 : 1.0;
+                subtitlePageFade_.startedAt = std::chrono::steady_clock::now();
+                StartUiAnimationTimer();
+            } else {
+                SelectSubtitlePage(page);
+            }
             return;
-        case SubtitleMenuAction::TabDanmaku:
-            subtitleMenuPage_ = SubtitleMenuPage::Danmaku;
-            hoveredSubtitleMenuItem_ = -1;
-            subtitleMenuScrollOffset_ = 0;
-            MarkLayoutDirty();
-            EnsureLayout();
-            InvalidateTransportArea();
-            InvalidateFullscreenOverlay();
-            return;
+        }
         case SubtitleMenuAction::AudioPassthroughToggle: {
             const auto snapshot = controller_.Snapshot();
             if (snapshot.media.has_value() && snapshot.media->hasAudio) {
@@ -1975,7 +1968,7 @@ void MainWindow::ToggleDolbyVisionHdrOutput() {
         LogApp(anvil::playback::LogLevel::Debug, L"hdr output toggle ignored auto_display_format=on");
         return;
     }
-    const bool windowsHdrEnabled = anvil::playback::CapabilityDetector::IsHdrEnabledNow();
+    const bool windowsHdrEnabled = WindowHdrEnabled();
     const auto currentSettings = controller_.Settings();
     if (!CurrentMediaHasHdrControls() ||
         !windowsHdrEnabled ||
@@ -2079,7 +2072,7 @@ void MainWindow::SetDisplayMetadataPassthrough(const bool enabled) {
         return;
     }
     auto settings = controller_.Settings();
-    const bool windowsHdrEnabled = anvil::playback::CapabilityDetector::IsHdrEnabledNow();
+    const bool windowsHdrEnabled = WindowHdrEnabled();
     if (!windowsHdrEnabled) {
         LogApp(anvil::playback::LogLevel::Debug,
                L"display metadata passthrough change ignored windows_hdr=off");
@@ -2118,7 +2111,7 @@ void MainWindow::SetDolbyVisionSystemPipelineExperimental(const bool enabled) {
         return;
     }
     auto settings = controller_.Settings();
-    const bool windowsHdrEnabled = anvil::playback::CapabilityDetector::IsHdrEnabledNow();
+    const bool windowsHdrEnabled = WindowHdrEnabled();
     if (enabled && !windowsHdrEnabled) {
         LogApp(anvil::playback::LogLevel::Debug,
                L"dolby vision experimental system pipeline change ignored windows_hdr=off");
@@ -2170,11 +2163,21 @@ void MainWindow::SetDolbyVisionSystemPipelineExperimental(const bool enabled) {
     PostWebUiState();
 }
 
+void MainWindow::SelectSubtitlePage(const SubtitleMenuPage page) {
+    subtitleMenuPage_ = page;
+    hoveredSubtitleMenuItem_ = -1;
+    subtitleMenuScrollOffset_ = 0;
+    MarkLayoutDirty();
+    EnsureLayout();
+    InvalidateTransportArea();
+    InvalidateFullscreenOverlay();
+}
+
 void MainWindow::ShowSubtitleMenu() {
     EnsureLayout();
 
     const auto snapshot = controller_.Snapshot();
-    if (subtitleMenuTarget_ > 0.0 || subtitleMenuAmount_ > 0.01) {
+    if (subtitleMenuTarget_ > 0.0) {
         HideSubtitleMenu();
         return;
     }

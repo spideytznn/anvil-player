@@ -494,6 +494,7 @@ export function buildHomeSections(
       sections.push({
         id: `${sourceId}:latest:${row.view.Id}`,
         sourceId,
+        libraryViewId: row.view.Id,
         title: `最新 ${row.view.Name ?? '媒体'}`,
         layout: 'poster',
         cards: row.items.map((item) => ({
@@ -554,6 +555,7 @@ export function mapItem(
     : undefined
   const mapped: MediaItem = {
     id: item.Id,
+    seriesId: item.Type === 'Episode' ? item.SeriesId : undefined,
     title: episodeTitle ?? item.Name ?? '未命名',
     originalTitle: item.OriginalTitle ?? item.SortName ?? item.Name ?? '',
     type,

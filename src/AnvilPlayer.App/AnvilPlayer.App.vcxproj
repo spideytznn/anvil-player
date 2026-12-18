@@ -70,6 +70,7 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
     <ClCompile Include="src\d3d12_tensor_preprocessor.cpp" />
     <ClCompile Include="src\directml_frame_interpolation_executor.cpp" />
     <ClCompile Include="src\windows_ml_frame_interpolation_executor.cpp" />
+    <ClCompile Include="src\display_hdr.cpp" />
     <ClCompile Include="src\display_refresh_rate.cpp" />
     <ClCompile Include="src\library_commands.cpp" />
     <ClCompile Include="src\library_window.cpp" />
@@ -115,6 +116,7 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
     <ClInclude Include="include\AnvilPlayer\App\d3d12_tensor_preprocessor.h" />
     <ClInclude Include="include\AnvilPlayer\App\directml_frame_interpolation_executor.h" />
     <ClInclude Include="include\AnvilPlayer\App\windows_ml_frame_interpolation_executor.h" />
+    <ClInclude Include="include\AnvilPlayer\App\display_hdr.h" />
     <ClInclude Include="include\AnvilPlayer\App\display_refresh_rate.h" />
     <ClInclude Include="include\AnvilPlayer\App\embedded_ffplay.h" />
     <ClInclude Include="include\AnvilPlayer\App\external_video_decoder.h" />
@@ -134,6 +136,9 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
     <ClInclude Include="include\AnvilPlayer\App\rect_util.h" />
     <ClInclude Include="include\AnvilPlayer\App\single_instance.h" />
     <ClInclude Include="include\AnvilPlayer\App\software_yuv_upload_layout.h" />
+    <ClInclude Include="include\AnvilPlayer\App\software_yuv_frame.h" />
+    <ClInclude Include="include\AnvilPlayer\App\yuv_sampling.h" />
+    <ClInclude Include="include\AnvilPlayer\App\subtitle_band.h" />
     <ClInclude Include="include\AnvilPlayer\App\string_util.h" />
     <ClInclude Include="include\AnvilPlayer\App\subtitle_util.h" />
     <ClInclude Include="include\AnvilPlayer\App\system_dolby_vision_player.h" />

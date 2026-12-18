@@ -1025,9 +1025,9 @@ void LibraryWindow::Show(const int commandShow) const {
     UpdateWindow(hwnd_);
 }
 
-bool LibraryWindow::DeliverLocalPlaybackProgress(const std::wstring& progressJson) const {
+bool LibraryWindow::DeliverPlayerMessage(const std::wstring& json) const {
     if (!webUiActive_ || !webUiHost_ || !webUiHost_->Ready()) return false;
-    webUiHost_->PostJson(progressJson);
+    webUiHost_->PostJson(json);
     return true;
 }
 
@@ -1753,6 +1753,8 @@ void LibraryWindow::HandleWebUiMessage(const std::wstring_view message) {
             std::filesystem::path(ReadJsonString(message, L"path").value_or(L"")),
             ReadJsonString(message, L"username").value_or(L""),
             ReadJsonString(message, L"password").value_or(L""));
+    } else if (MessageContains(message, L"\"command\":\"playbackQueue\"")) {
+        if (playbackQueueRelay_) playbackQueueRelay_(std::wstring(message));
     } else if (MessageContains(message, L"\"command\":\"requestPlayback\"")) {
         if (const auto path = ReadJsonString(message, L"path")) {
             const double startRatio = ReadJsonNumber(message, L"startPositionRatio").value_or(0.0);

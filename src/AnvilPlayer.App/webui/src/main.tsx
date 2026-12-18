@@ -1,10 +1,13 @@
 import React from 'react'
 import ReactDOM from 'react-dom/client'
+import { LazyMotion, MotionConfig, domMax } from 'motion/react'
+import { fluid } from './motion'
 import App from './App'
 import LibraryApp from './LibraryApp'
 import { postNativeCommand } from './nativeBridge'
 import { installAutoHidingScrollbars } from './scrollbars'
 import './styles.css'
+import './cinema.css'
 
 function Root(): JSX.Element {
   const [hash, setHash] = React.useState(() => window.location.hash)
@@ -34,6 +37,10 @@ function Root(): JSX.Element {
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
-    <Root />
+    <LazyMotion features={domMax}>
+      <MotionConfig reducedMotion="user" transition={{ duration: 0.34, ease: fluid }}>
+        <Root />
+      </MotionConfig>
+    </LazyMotion>
   </React.StrictMode>
 )

@@ -3,6 +3,7 @@
 #include "AnvilPlayer/App/color_math.h"
 #include "AnvilPlayer/App/color_metadata_util.h"
 #include "AnvilPlayer/App/libass_subtitle_renderer.h"
+#include "AnvilPlayer/App/software_yuv_frame.h"
 #include "AnvilPlayer/App/string_util.h"
 #include "AnvilPlayer/App/subtitle_util.h"
 
@@ -15,8 +16,6 @@ extern "C" {
 #include <libavutil/mastering_display_metadata.h>
 #include <libavutil/pixdesc.h>
 }
-
-#include <emmintrin.h>
 
 #include <algorithm>
 #include <cmath>
@@ -222,80 +221,15 @@ uint16_t ReadLe16(const uint8_t* value) {
            static_cast<uint16_t>(static_cast<uint16_t>(value[1]) << 8);
 }
 
-void WriteLe16(uint8_t* destination, const uint16_t value) {
-    destination[0] = static_cast<uint8_t>(value & 0xFF);
-    destination[1] = static_cast<uint8_t>((value >> 8) & 0xFF);
-}
-
-uint16_t Yuv420P10SampleToP010(const uint8_t* value) {
-    // FFmpeg yuv420p10le stores the 10 useful bits in the low bits of a
-    // 16-bit little-endian word. DXGI P010 expects those bits in the high
-    // 10 bits, so shift before uploading to the P010 texture.
-    return static_cast<uint16_t>((ReadLe16(value) & 0x03FFu) << 6);
-}
-
-void ConvertYuv420P10RowToP010(uint8_t* destination, const uint8_t* source, const int samples) {
-    const __m128i mask10 = _mm_set1_epi16(static_cast<short>(0x03FF));
-    int x = 0;
-    for (; x + 8 <= samples; x += 8) {
-        const __m128i src = _mm_loadu_si128(reinterpret_cast<const __m128i*>(source + static_cast<std::size_t>(x) * 2));
-        const __m128i out = _mm_slli_epi16(_mm_and_si128(src, mask10), 6);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(destination + static_cast<std::size_t>(x) * 2), out);
-    }
-    for (; x < samples; ++x) {
-        WriteLe16(destination + static_cast<std::size_t>(x) * 2,
-                  Yuv420P10SampleToP010(source + static_cast<std::size_t>(x) * 2));
-    }
-}
-
-void InterleaveYuv420P10RowToP010Uv(uint8_t* destination,
-                                    const uint8_t* sourceU,
-                                    const uint8_t* sourceV,
-                                    const int chromaSamples) {
-    const __m128i mask10 = _mm_set1_epi16(static_cast<short>(0x03FF));
-    int x = 0;
-    for (; x + 8 <= chromaSamples; x += 8) {
-        const __m128i u = _mm_slli_epi16(
-            _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sourceU + static_cast<std::size_t>(x) * 2)), mask10),
-            6);
-        const __m128i v = _mm_slli_epi16(
-            _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sourceV + static_cast<std::size_t>(x) * 2)), mask10),
-            6);
-        const __m128i lo = _mm_unpacklo_epi16(u, v);
-        const __m128i hi = _mm_unpackhi_epi16(u, v);
-        uint8_t* dst = destination + static_cast<std::size_t>(x) * 4;
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), lo);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), hi);
-    }
-    for (; x < chromaSamples; ++x) {
-        WriteLe16(destination + static_cast<std::size_t>(x) * 4,
-                  Yuv420P10SampleToP010(sourceU + static_cast<std::size_t>(x) * 2));
-        WriteLe16(destination + static_cast<std::size_t>(x) * 4 + 2,
-                  Yuv420P10SampleToP010(sourceV + static_cast<std::size_t>(x) * 2));
-    }
-}
-
 bool PackYuv420P10FrameToP010(const AVFrame* frame,
                               NativeYuvPlanes& out,
                               const std::size_t maxBytes) {
-    if (!frame ||
-        frame->format != AV_PIX_FMT_YUV420P10LE ||
-        frame->width <= 0 ||
-        frame->height <= 0 ||
-        (frame->width % 2) != 0 ||
-        (frame->height % 2) != 0 ||
-        !frame->data[0] ||
-        !frame->data[1] ||
-        !frame->data[2]) {
-        return false;
-    }
-
+    if (!frame || frame->format != AV_PIX_FMT_YUV420P10LE) return false;
+    const auto layout = InspectSoftware420(*frame);
+    if (!layout.bitDepth) return false;
     const int width = frame->width;
     const int height = frame->height;
-    if (width > std::numeric_limits<int>::max() / 2) {
-        return false;
-    }
-    const int yStride = width * 2;
+    const int yStride = layout.rowBytes;
     const int uvStride = yStride;
     const int uvHeight = height / 2;
     const std::size_t yBytes = static_cast<std::size_t>(yStride) * static_cast<std::size_t>(height);
@@ -312,25 +246,8 @@ bool PackYuv420P10FrameToP010(const AVFrame* frame,
         return false;
     }
 
-    const uint8_t* srcY = frame->data[0];
-    const int srcYStride = frame->linesize[0];
-    for (int row = 0; row < height; ++row) {
-        const uint8_t* srcRow = srcY + static_cast<std::size_t>(row) * srcYStride;
-        uint8_t* dstRow = buffer->data() + static_cast<std::size_t>(row) * yStride;
-        ConvertYuv420P10RowToP010(dstRow, srcRow, width);
-    }
-
-    const uint8_t* srcU = frame->data[1];
-    const uint8_t* srcV = frame->data[2];
-    const int srcUStride = frame->linesize[1];
-    const int srcVStride = frame->linesize[2];
-    uint8_t* uvDst = buffer->data() + static_cast<std::size_t>(yStride) * height;
-    for (int row = 0; row < uvHeight; ++row) {
-        const uint8_t* uRow = srcU + static_cast<std::size_t>(row) * srcUStride;
-        const uint8_t* vRow = srcV + static_cast<std::size_t>(row) * srcVStride;
-        uint8_t* dstRow = uvDst + static_cast<std::size_t>(row) * uvStride;
-        InterleaveYuv420P10RowToP010Uv(dstRow, uRow, vRow, width / 2);
-    }
+    WriteSoftware420(*frame, layout, buffer->data(), yStride,
+                     buffer->data() + yBytes, uvStride);
 
     out.width = width;
     out.height = height;
@@ -1079,6 +996,7 @@ bool FfmpegVideoDecoder::Start(const std::filesystem::path& mediaPath,
     hardwareFormatLogged_ = false;
     zeroCopyFallbackLogged_ = false;
     firstDecodedFrameLogged_ = false;
+    softwareYuvLogged_ = false;
     firstHardwareFrameLogged_ = false;
     firstCpuTransferFrameLogged_ = false;
     receiveEagainLogCount_ = 0;
@@ -1170,24 +1088,7 @@ bool FfmpegVideoDecoder::Start(const std::filesystem::path& mediaPath,
     schedulePrimed_ = false;
     {
         std::scoped_lock lock(mutex_);
-        latestFrame_.bgra.reset();
-        latestFrame_.yuv = {};
-        latestFrame_.serial = 0;
-        latestFrame_.timelineSerial = 0;
-        latestFrame_.width = latestFrame_.height = latestFrame_.stride = 0;
-        latestFrame_.hardwareFrameRef.reset();
-        latestFrame_.d3d12Texture.Reset();
-        latestFrame_.d3d12ReadyFence.Reset();
-        latestFrame_.d3d12Subresource = 0;
-        latestFrame_.d3d12ReadyFenceValue = 0;
-        latestFrame_.d3dFormat = DXGI_FORMAT_UNKNOWN;
-        latestFrame_.softwareFormat = AV_PIX_FMT_NONE;
-        latestFrame_.color = {};
-        latestFrame_.dynamicMetadataPath.clear();
-        latestFrame_.dynamicMetadataDetails.clear();
-        latestFrame_.subtitleText.clear();
-        latestFrame_.subtitleBitmaps.clear();
-        latestFrame_.subtitlesPrepared = false;
+        ReplaceLatestLocked(nullptr);
         frameQueue_.clear();
         stats_ = {};
         stats_.decoder = preferHardwareDecode_ ? L"ffmpeg_d3d12va_pending"
@@ -1373,45 +1274,30 @@ int FfmpegVideoDecoder::InterruptCallback(void* opaque) {
 }
 
 bool FfmpegVideoDecoder::LatestFrame(NativeVideoFrame& frame) const {
-    std::unique_lock lock(mutex_, std::try_to_lock);
-    if (!lock.owns_lock() || !latestFrame_.HasContent()) {
-        return false;
-    }
-    const uint64_t activeSerial = CurrentTimelineSerial();
-    if (latestFrame_.timelineSerial != 0 && latestFrame_.timelineSerial != activeSerial) {
-        return false;
-    }
-    frame = latestFrame_;
-    return true;
+    return VisitLatestFrame([&frame](const NativeVideoFrame& snapshot) { frame = snapshot; });
 }
 
 std::wstring FfmpegVideoDecoder::LatestDynamicMetadata() const {
-    std::unique_lock lock(mutex_, std::try_to_lock);
-    if (!lock.owns_lock() || !latestFrame_.HasContent()) {
-        return {};
-    }
-    const uint64_t activeSerial = CurrentTimelineSerial();
-    if (latestFrame_.timelineSerial != 0 && latestFrame_.timelineSerial != activeSerial) {
-        return {};
-    }
-
-    std::wstring metadata = latestFrame_.dynamicMetadataPath;
-    if (metadata.empty() && latestFrame_.dovi && latestFrame_.dovi->valid) {
-        metadata = L"dolby_vision_shader";
-    }
-    if (!metadata.empty() && !latestFrame_.dynamicMetadataDetails.empty()) {
-        metadata += L" " + latestFrame_.dynamicMetadataDetails;
-    }
+    std::wstring metadata;
+    VisitLatestFrame([&metadata](const NativeVideoFrame& frame) {
+        metadata = frame.dynamicMetadataPath;
+        if (metadata.empty() && frame.dovi && frame.dovi->valid) {
+            metadata = L"dolby_vision_shader";
+        }
+        if (!metadata.empty() && !frame.dynamicMetadataDetails.empty()) {
+            metadata += L" " + frame.dynamicMetadataDetails;
+        }
+    });
     return metadata;
 }
 
 void FfmpegVideoDecoder::ClearFrame() {
-    NativeVideoFrame retiredLatestFrame;
+    std::shared_ptr<const NativeVideoFrame> retiredLatestFrame;
     std::deque<NativeVideoFrame> retiredFrameQueue;
     {
         std::scoped_lock lock(mutex_);
         ResetSeekRecoveryLocked();
-        retiredLatestFrame = std::move(latestFrame_);
+        retiredLatestFrame = ReplaceLatestLocked(nullptr);
         retiredFrameQueue.swap(frameQueue_);
         stats_.queueDepth = 0;
         stats_.packetQueueDepth = 0;
@@ -1486,10 +1372,10 @@ void FfmpegVideoDecoder::ApplyPendingClockResetLocked() {
 
 void FfmpegVideoDecoder::DropStaleFramesLocked() {
     const uint64_t activeSerial = CurrentTimelineSerial();
-    if (latestFrame_.HasContent() &&
-        latestFrame_.timelineSerial != 0 &&
-        latestFrame_.timelineSerial != activeSerial) {
-        latestFrame_ = {};
+    if (LatestFrameLocked().HasContent() &&
+        LatestFrameLocked().timelineSerial != 0 &&
+        LatestFrameLocked().timelineSerial != activeSerial) {
+        ReplaceLatestLocked(nullptr);
         ++stats_.droppedStale;
     }
 
@@ -1572,8 +1458,8 @@ void FfmpegVideoDecoder::UpdateSeekRecoveryAfterPublishLocked(
                                    now - seekRecovery_.visualStartedAt)
                              : std::chrono::milliseconds{0};
     const bool softwareFrame =
-        latestFrame_.HasYuv() ||
-        latestFrame_.HasPixels() ||
+        LatestFrameLocked().HasYuv() ||
+        LatestFrameLocked().HasPixels() ||
         (!frameQueue_.empty() && (frameQueue_.front().HasYuv() || frameQueue_.front().HasPixels()));
     const int warmupFrameCount = softwareFrame
                                      ? kSeekRecoverySoftwareWarmupFrameCount
@@ -1729,7 +1615,7 @@ bool FfmpegVideoDecoder::WaitForEnhancementPreroll(const std::chrono::millisecon
                 if (publishReadyFrame) {
                     NativeVideoFrame frameToPublish = std::move(frameQueue_.front());
                     frameQueue_.pop_front();
-                    latestFrame_ = std::move(frameToPublish);
+                    ReplaceLatestLocked(std::make_shared<const NativeVideoFrame>(std::move(frameToPublish)));
                     ++stats_.rendered;
                     stats_.buffering = false;
                     schedulePrimed_ = true;
@@ -1739,8 +1625,8 @@ bool FfmpegVideoDecoder::WaitForEnhancementPreroll(const std::chrono::millisecon
                 UpdateBufferedStatsLocked();
                 ready = true;
             } else if (!publishReadyFrame &&
-                       latestFrame_.HasEnhancementSurface() &&
-                       closeToTarget(latestFrame_)) {
+                       LatestFrameLocked().HasEnhancementSurface() &&
+                       closeToTarget(LatestFrameLocked())) {
                 ready = true;
             } else if (!frameQueue_.empty()) {
                 const auto base = std::find_if(frameQueue_.begin(), frameQueue_.end(), closeToTarget);
@@ -2011,6 +1897,7 @@ void FfmpegVideoDecoder::DecodeLoop() {
             break;
         }
         streamColorMetadata_ = BuildColorMetadata(codecpar);
+        streamChromaLocation_ = codecpar->chroma_location;
         LogThread(LogLevel::Info,
                   L"decoder",
                   L"input_color primaries=" + anvil::playback::ToDisplayString(streamColorMetadata_.primaries) +
@@ -2248,7 +2135,7 @@ void FfmpegVideoDecoder::DecodeLoop() {
 
         auto hasDecodedPreroll = [&]() {
             std::scoped_lock lock(mutex_);
-            return latestFrame_.HasContent() || !frameQueue_.empty() || stats_.rendered > 0;
+            return LatestFrameLocked().HasContent() || !frameQueue_.empty() || stats_.rendered > 0;
         };
 
         auto decodedQueueNearCapacity = [&]() {
@@ -2667,7 +2554,11 @@ void FfmpegVideoDecoder::DecodeLoop() {
             const bool enhancementPrerollWaitActive = enhancementPrerollWaitActive_.load();
             const bool seekPrerollWaiting = seekPrerollPending_.load();
             if (paused && hasPreroll && !enhancementPrerollWaitActive) {
-                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                std::unique_lock lock(mutex_);
+                frameQueueCv_.wait_for(lock, std::chrono::milliseconds{100}, [this]() {
+                    return stopping_.load() || !playbackPaused_.load() || HasPendingSeek() ||
+                           enhancementPrerollWaitActive_.load();
+                });
                 continue;
             }
 
@@ -2697,7 +2588,16 @@ void FfmpegVideoDecoder::DecodeLoop() {
                     readAheadPackets(elOverlay ? kDolbyVisionEnhancementPlayingPacketReadAheadBatch
                                                : kPlayingPacketReadAheadBatch);
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+                // The scheduler notifies as soon as it consumes a frame. Keep
+                // the short timeout only when shared demux still needs data.
+                const auto wait = std::chrono::milliseconds{
+                    audioPacketSinkActive && shouldReadPlayingPackets() ? 1 : 25};
+                std::unique_lock lock(mutex_);
+                frameQueueCv_.wait_for(lock, wait, [this]() {
+                    return stopping_.load() || HasPendingSeek() || playbackPaused_.load() ||
+                           frameQueue_.empty() ||
+                           frameQueue_.size() + 1 < MaxQueueDepthForFrame(frameQueue_.back());
+                });
                 continue;
             }
 
@@ -2738,7 +2638,7 @@ void FfmpegVideoDecoder::DecodeLoop() {
                     {
                         std::scoped_lock lock(mutex_);
                         stats_.buffering = false;
-                        stats_.clockPosition = latestFrame_.HasContent() ? latestFrame_.pts : startPosition_;
+                        stats_.clockPosition = LatestFrameLocked().HasContent() ? LatestFrameLocked().pts : startPosition_;
                         eofPosition = stats_.clockPosition;
                         UpdateBufferedStatsLocked();
                     }
@@ -4268,7 +4168,6 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
         if (builtTexture) {
             textureFrame.timelineSerial = frameTimelineSerial;
             if (dolbyVisionStream_) {
-                textureFrame.dolbyVisionRpu = ExtractDolbyVisionRpu(frame);
                 textureFrame.dovi = ExtractFrameDolbyVisionMetadata(frame);
                 if (textureFrame.dovi && textureFrame.dovi->valid) {
                     const bool creativeTrim = textureFrame.dovi->dmLevel2Present ||
@@ -4338,6 +4237,10 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
         const int transferError = av_hwframe_transfer_data(softwareFrame, frame, 0);
         if (transferError < 0) {
             LogThreadError(L"av_hwframe_transfer_data failed: " + FfmpegErrorString(transferError));
+            return false;
+        }
+        if (av_frame_copy_props(softwareFrame, frame) < 0) {
+            LogThreadError(L"failed to retain hardware frame color metadata");
             return false;
         }
         softwareFrame->pts = frame->pts;
@@ -4434,7 +4337,7 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
                 bool hasRenderedFrame = false;
                 {
                     std::scoped_lock lock(mutex_);
-                    hasRenderedFrame = stats_.rendered > 0 || latestFrame_.HasContent();
+                    hasRenderedFrame = stats_.rendered > 0 || LatestFrameLocked().HasContent();
                 }
                 ++dolbyVisionEnhancementStartupMisses_;
                 const bool retainedBase = !pendingDolbyVisionBaseFrame_.has_value();
@@ -4466,41 +4369,11 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
     }
 
 
-    SwsContext* cached = sws_getCachedContext(swsCtx,
-                                              srcW,
-                                              srcH,
-                                              static_cast<AVPixelFormat>(frame->format),
-                                              srcW,
-                                              srcH,
-                                              AV_PIX_FMT_BGRA,
-                                              SWS_BILINEAR,
-                                              nullptr,
-                                              nullptr,
-                                              nullptr);
-    if (!cached) {
-        LogThreadError(L"sws_getCachedContext failed");
-        return false;
-    }
-    swsCtx = cached;
-
-    const int stride = srcW * 4;
-    const std::size_t needed = static_cast<std::size_t>(stride) * static_cast<std::size_t>(srcH);
-    auto pixels = AcquireReusableBgraBuffer(needed);
-    if (!pixels || pixels->size() < needed) {
-        LogThreadError(L"BGRA frame buffer allocation failed");
-        return false;
-    }
-
-    uint8_t* dst[1] = {pixels->data()};
-    int dstStride[1] = {stride};
-    sws_scale(swsCtx, frame->data, frame->linesize, 0, srcH, dst, dstStride);
-
     NativeVideoFrame queued;
     queued.width = srcW;
     queued.height = srcH;
-    queued.stride = stride;
-    queued.bgra = std::move(pixels);
-    queued.softwareFormat = AV_PIX_FMT_BGRA;
+    queued.chromaLocation = frame->chroma_location != AVCHROMA_LOC_UNSPECIFIED
+        ? frame->chroma_location : streamChromaLocation_;
     queued.color = MergeFrameColorMetadata(frame, streamColorMetadata_);
     queued.hdr10PlusPayload = ExtractHdr10PlusPayload(frame);
     queued.hdr10Plus = ExtractHdr10PlusMetadata(frame);
@@ -4516,6 +4389,56 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
             queued.dynamicMetadataPath = L"dolby_vision_shader";
             queued.dynamicMetadataDetails = DoviFrameSummary(queued.dovi.get());
         }
+    }
+    // The interpolation pixel executor still requires RGB input. For normal
+    // presentation let FFmpeg own the planes until the renderer actually
+    // displays them. Frames superseded in the scheduler never get converted.
+    const auto layout = InspectSoftware420(*frame);
+    if (layout.bitDepth && layout.retainedBytes <= kDecodedFrameMemoryBudgetBytes &&
+        !dolbyVisionStream_ && !enhancementOverlayPath &&
+        (oneShotFrame_ || !interpolationRequested_.load())) {
+        auto retained = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
+        if (retained) {
+            queued.softwareFormat = static_cast<AVPixelFormat>(frame->format);
+            queued.yuv.width = srcW;
+            queued.yuv.height = srcH;
+            queued.yuv.yStride = queued.yuv.uvStride = layout.rowBytes;
+            queued.yuv.bitDepth = layout.bitDepth;
+            queued.yuv.retainedBytes = layout.retainedBytes;
+            av_frame_move_ref(retained.get(), frame);
+            queued.yuv.decoded = std::move(retained);
+            if (!softwareYuvLogged_) {
+                softwareYuvLogged_ = true;
+                LogThread(LogLevel::Info, L"decoder",
+                          L"software_frame path=direct_yuv_upload format=" +
+                              PixelFormatName(queued.softwareFormat) +
+                              L" depth=" + std::to_wstring(layout.bitDepth));
+            }
+        }
+    }
+    if (!queued.HasYuv()) {
+        if (srcW > std::numeric_limits<int>::max() / 4) return false;
+        const int stride = srcW * 4;
+        auto pixels = AcquireReusableBgraBuffer(static_cast<std::size_t>(stride) * srcH);
+        if (!pixels) {
+            LogThreadError(L"BGRA frame buffer allocation failed");
+            return false;
+        }
+        swsCtx = sws_getCachedContext(swsCtx, srcW, srcH, static_cast<AVPixelFormat>(frame->format),
+                                      srcW, srcH, AV_PIX_FMT_BGRA, SWS_BILINEAR, nullptr, nullptr, nullptr);
+        if (!swsCtx) {
+            LogThreadError(L"sws_getCachedContext failed");
+            return false;
+        }
+        uint8_t* dst[4] = {pixels->data()};
+        int dstStride[4] = {stride};
+        if (sws_scale(swsCtx, frame->data, frame->linesize, 0, srcH, dst, dstStride) != srcH) {
+            LogThreadError(L"incomplete software RGB conversion");
+            return false;
+        }
+        queued.stride = stride;
+        queued.bgra = std::move(pixels);
+        queued.softwareFormat = AV_PIX_FMT_BGRA;
     }
     queued.pts = pts;
     queued.serial = ++serial;
@@ -4550,13 +4473,6 @@ bool FfmpegVideoDecoder::TryBuildD3D12TextureFrame(AVFrame* frame,
         LogZeroCopyFallbackOnce(L"d3d12_texture_device_mismatch");
         return false;
     }
-    AVFrame* retained = av_frame_alloc();
-    if (!retained) return false;
-    const int refError = av_frame_ref(retained, frame);
-    if (refError < 0) {
-        av_frame_free(&retained);
-        return false;
-    }
     const int textureWidth = static_cast<int>(std::min<UINT64>(
         desc.Width, static_cast<UINT64>(std::numeric_limits<int>::max())));
     const int textureHeight = static_cast<int>(std::min<UINT>(
@@ -4570,7 +4486,12 @@ bool FfmpegVideoDecoder::TryBuildD3D12TextureFrame(AVFrame* frame,
         frame->width, frame->height, textureWidth, textureHeight,
         cropToInt(frame->crop_left), cropToInt(frame->crop_top),
         cropToInt(frame->crop_right), cropToInt(frame->crop_bottom));
-    if (!samplingRegion.valid) {
+    if (!samplingRegion.valid) return false;
+    AVFrame* retained = av_frame_clone(frame);
+    if (!retained) return false;
+    try {
+        out.hardwareFrameRef = std::make_shared<DecodedSurface>(retained);
+    } catch (const std::bad_alloc&) {
         av_frame_free(&retained);
         return false;
     }
@@ -4586,12 +4507,11 @@ bool FfmpegVideoDecoder::TryBuildD3D12TextureFrame(AVFrame* frame,
     out.sourceUvRect = samplingRegion.uvRect;
     out.softwareFormat = HardwareFrameSoftwareFormat(frame);
     out.color = MergeFrameColorMetadata(frame, streamColorMetadata_);
+    out.chromaLocation = frame->chroma_location != AVCHROMA_LOC_UNSPECIFIED
+        ? frame->chroma_location : streamChromaLocation_;
     out.hdr10PlusPayload = ExtractHdr10PlusPayload(frame);
     out.hdr10Plus = ExtractHdr10PlusMetadata(frame);
     out.dolbyVisionRpu = ExtractDolbyVisionRpu(frame);
-    out.hardwareFrameRef = std::shared_ptr<AVFrame>(retained, [](AVFrame* value) {
-        if (value) av_frame_free(&value);
-    });
     out.pts = pts;
     out.serial = ++serial;
     out.timelineSerial = CurrentTimelineSerial();
@@ -4619,7 +4539,7 @@ bool FfmpegVideoDecoder::PublishImmediateFrame(NativeVideoFrame&& frame) {
         stats_.buffering = false;
         stats_.timelineSerial = frame.timelineSerial != 0 ? frame.timelineSerial : CurrentTimelineSerial();
         ++stats_.rendered;
-        latestFrame_ = frame;
+        ReplaceLatestLocked(std::make_shared<const NativeVideoFrame>(std::move(frame)));
     }
     NotifyFrameReady();
     stopping_.store(true);
@@ -4771,12 +4691,12 @@ bool FfmpegVideoDecoder::ApplyPendingSeek(AVFormatContext* formatCtx,
         }
     }
 
-    NativeVideoFrame retiredLatestFrame;
+    std::shared_ptr<const NativeVideoFrame> retiredLatestFrame;
     std::deque<NativeVideoFrame> retiredFrameQueue;
     {
         std::scoped_lock lock(mutex_);
         const bool prerollAfterSeek = !playbackPaused_.load();
-        retiredLatestFrame = std::move(latestFrame_);
+        retiredLatestFrame = ReplaceLatestLocked(nullptr);
         retiredFrameQueue.swap(frameQueue_);
         schedulePrimed_ = false;
         fallbackClockAnchor_.reset();
@@ -4985,14 +4905,16 @@ bool FfmpegVideoDecoder::RefreshLatestFrameSubtitles() {
     };
 
     std::scoped_lock lock(mutex_);
-    if (!latestFrame_.HasContent()) {
+    if (!LatestFrameLocked().HasContent()) {
         return false;
     }
-    const std::wstring previousText = latestFrame_.subtitleText;
-    const uint64_t previousBitmapFingerprint = bitmapFingerprint(latestFrame_.subtitleBitmaps);
-    RefreshFrameSubtitles(latestFrame_, true);
-    return latestFrame_.subtitleText != previousText ||
-           bitmapFingerprint(latestFrame_.subtitleBitmaps) != previousBitmapFingerprint;
+    const std::wstring previousText = LatestFrameLocked().subtitleText;
+    const uint64_t previousBitmapFingerprint = bitmapFingerprint(LatestFrameLocked().subtitleBitmaps);
+    auto updated = std::make_shared<NativeVideoFrame>(*latestFrame_);
+    RefreshFrameSubtitles(*updated, true);
+    ReplaceLatestLocked(std::move(updated));
+    return LatestFrameLocked().subtitleText != previousText ||
+           bitmapFingerprint(LatestFrameLocked().subtitleBitmaps) != previousBitmapFingerprint;
 }
 
 bool FfmpegVideoDecoder::RefreshQueuedFrameSubtitles() {
@@ -5018,8 +4940,10 @@ bool FfmpegVideoDecoder::RefreshQueuedFrameSubtitles() {
 
     bool latestChanged = false;
     std::scoped_lock lock(mutex_);
-    if (latestFrame_.HasContent()) {
-        latestChanged = refreshChanged(latestFrame_);
+    if (LatestFrameLocked().HasContent()) {
+        auto updated = std::make_shared<NativeVideoFrame>(*latestFrame_);
+        latestChanged = refreshChanged(*updated);
+        ReplaceLatestLocked(std::move(updated));
     }
     for (auto& frame : frameQueue_) {
         refreshChanged(frame);
@@ -5480,6 +5404,7 @@ std::shared_ptr<std::vector<uint8_t>> FfmpegVideoDecoder::AcquireReusableBgraBuf
 
 std::size_t FfmpegVideoDecoder::FrameQueueCostBytes(const NativeVideoFrame& frame) {
     std::size_t bytes = 0;
+    bytes = SaturatingAddBytes(bytes, frame.yuv.retainedBytes);
     bytes = SaturatingAddBytes(bytes, BufferCapacityBytes(frame.yuv.data));
     bytes = SaturatingAddBytes(bytes, BufferCapacityBytes(frame.bgra));
     bytes = SaturatingAddBytes(bytes, BufferCapacityBytes(frame.enhancementYuv.data));
@@ -5509,7 +5434,15 @@ bool FfmpegVideoDecoder::HasQueueCapacityLocked(const NativeVideoFrame& frame) c
         return false;
     }
 
-    std::size_t queuedBytes = FrameQueueCostBytes(latestFrame_);
+    std::size_t queuedBytes = FrameQueueCostBytes(LatestFrameLocked());
+    // An 8K P010 frame can exceed half the normal queue budget. Waiting for
+    // the displayed frame to be replaced before admitting its successor
+    // deadlocks. Borrow only the unused EL partition for that single handoff.
+    if (frameQueue_.empty() && !enableDolbyVisionEnhancementDecode_ &&
+        (LatestFrameLocked().yuv.decoded || frame.yuv.decoded)) {
+        return FitsWithinBudget(queuedBytes, incomingBytes,
+                                kMaxCpuQueuedFrameBytes + kEnhancementMemoryBudgetBytes);
+    }
     if (queuedBytes > kMaxCpuQueuedFrameBytes) {
         return false;
     }
@@ -5527,14 +5460,14 @@ bool FfmpegVideoDecoder::HasQueueCapacityLocked(const NativeVideoFrame& frame) c
 void FfmpegVideoDecoder::UpdateBufferedStatsLocked() {
     stats_.timelineSerial = CurrentTimelineSerial();
     stats_.queueDepth = frameQueue_.size();
-    const auto decodedStart = latestFrame_.HasContent()
-                                  ? latestFrame_.pts
+    const auto decodedStart = LatestFrameLocked().HasContent()
+                                  ? LatestFrameLocked().pts
                                   : (frameQueue_.empty() ? stats_.clockPosition : frameQueue_.front().pts);
     std::chrono::milliseconds decodedEnd = decodedStart;
     std::chrono::milliseconds decodedDuration{0};
     if (frameQueue_.empty()) {
-        if (latestFrame_.HasContent()) {
-            decodedEnd = latestFrame_.pts;
+        if (LatestFrameLocked().HasContent()) {
+            decodedEnd = LatestFrameLocked().pts;
         }
         stats_.bufferedEnd = std::max(decodedEnd, stats_.readAheadEnd);
         stats_.bufferedDuration = std::max(stats_.readAheadDuration,
@@ -5694,7 +5627,7 @@ bool FfmpegVideoDecoder::SeekPrerollReadyLocked() const {
 }
 
 bool FfmpegVideoDecoder::EnqueuePresentationFrame(NativeVideoFrame&& frame) {
-    // The decoder publishes only original D3D12VA surfaces. Look-ahead,
+    // The decoder publishes only original frames. Look-ahead,
     // preprocessing, DirectML submission and generated-frame cadence are
     // renderer Frame Graph responsibilities.
     frame.frameRateNumerator = videoFrameRateNumerator_;
@@ -5749,8 +5682,8 @@ bool FfmpegVideoDecoder::EnqueueFrame(NativeVideoFrame&& frame) {
             UpdateBufferedStatsLocked();
             return true;
         }
-        WakeScheduler();
         bool queued = false;
+        bool wake = false;
         {
             std::unique_lock lock(mutex_);
             DropStaleFramesLocked();
@@ -5761,6 +5694,7 @@ bool FfmpegVideoDecoder::EnqueueFrame(NativeVideoFrame&& frame) {
                 return true;
             }
             if (HasQueueCapacityLocked(frame)) {
+                wake = frameQueue_.empty() || seekPrerollPending_.load() || networkRebuffering_;
                 frameQueue_.push_back(std::move(frame));
                 stats_.buffering = seekPrerollPending_.load() || networkRebuffering_;
                 UpdateBufferedStatsLocked();
@@ -5768,8 +5702,14 @@ bool FfmpegVideoDecoder::EnqueueFrame(NativeVideoFrame&& frame) {
             } else if (playbackPaused_.load()) {
                 ++stats_.droppedQueueFull;
                 queued = true;
+            } else if (frameQueue_.empty()) {
+                // Nothing can drain to create space. Do not spin forever.
+                ++stats_.droppedQueueFull;
+                lock.unlock();
+                LogThreadError(L"decoded frame pair exceeds the CPU queue memory budget");
+                return false;
             } else {
-                frameQueueCv_.wait_for(lock, std::chrono::milliseconds{2}, [this, &frame]() {
+                frameQueueCv_.wait_for(lock, std::chrono::milliseconds{25}, [this, &frame]() {
                     return stopping_.load() ||
                            HasPendingSeek() ||
                            playbackPaused_.load() ||
@@ -5778,7 +5718,7 @@ bool FfmpegVideoDecoder::EnqueueFrame(NativeVideoFrame&& frame) {
             }
         }
         if (queued) {
-            WakeScheduler();
+            if (wake) WakeScheduler();
             return true;
         }
     }
@@ -5797,36 +5737,78 @@ void FfmpegVideoDecoder::WakeScheduler() {
     {
         std::scoped_lock lock(schedulerMutex_);
         schedulerWakeRequested_ = true;
+        if (schedulerWakeEvent_) SetEvent(schedulerWakeEvent_);
     }
     schedulerCv_.notify_one();
 }
 
 void FfmpegVideoDecoder::SchedulerLoop() {
+    // Timed condition-variable waits may be rounded up to a whole Windows
+    // timer tick. A thread-local high-resolution timer leaves the system
+    // timer period untouched. Keep the CV path on older hosts.
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                          TIMER_MODIFY_STATE | SYNCHRONIZE);
     std::unique_lock lock(schedulerMutex_);
+    if (timer) schedulerWakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     while (!stopping_.load() && running_.load()) {
         schedulerWakeRequested_ = false;
         lock.unlock();
         ScheduleDueFrames();
         bool hasQueuedFrames = false;
+        std::chrono::milliseconds delay{2};
         {
             std::scoped_lock queueLock(mutex_);
             hasQueuedFrames = !frameQueue_.empty();
+            if (hasQueuedFrames && !seekPrerollPending_.load() && !networkRebuffering_ &&
+                seekRecovery_.phase != SeekRecoveryPhase::VisualWarmup) {
+                // Leave headroom for early delivery and a moving audio clock.
+                // Controls and enqueues can always interrupt this wait.
+                const auto tolerance = std::chrono::milliseconds{stats_.earlyToleranceMs};
+                const auto lead = frameQueue_.front().pts - stats_.clockPosition - tolerance;
+                if (playbackPaused_.load() && lead.count() > 0) {
+                    delay = std::chrono::milliseconds{100};
+                } else if (lead.count() > 0) {
+                    delay = stats_.usingAudioClock
+                                ? std::clamp(lead / 2, std::chrono::milliseconds{2}, std::chrono::milliseconds{10})
+                                : std::min(lead, std::chrono::milliseconds{20});
+                }
+            }
         }
         lock.lock();
         const auto wakeRequested = [this]() {
             return stopping_.load() || !running_.load() || schedulerWakeRequested_;
         };
+        if (wakeRequested()) continue;
+        if (hasQueuedFrames && schedulerWakeEvent_) {
+            LARGE_INTEGER due{};
+            due.QuadPart = -10000LL * delay.count();
+            // A wake already consumed above must not cancel the next wait.
+            ResetEvent(schedulerWakeEvent_);
+            if (SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+                const HANDLE events[]{schedulerWakeEvent_, timer};
+                lock.unlock();
+                const DWORD result = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+                lock.lock();
+                if (result != WAIT_FAILED) continue;
+            }
+            CloseHandle(schedulerWakeEvent_);
+            schedulerWakeEvent_ = nullptr;
+        }
         if (hasQueuedFrames) {
-            schedulerCv_.wait_for(lock, std::chrono::milliseconds{2}, wakeRequested);
+            schedulerCv_.wait_for(lock, delay, wakeRequested);
         } else {
             schedulerCv_.wait(lock, wakeRequested);
         }
     }
+    if (schedulerWakeEvent_) CloseHandle(schedulerWakeEvent_);
+    schedulerWakeEvent_ = nullptr;
+    if (timer) CloseHandle(timer);
 }
 
 void FfmpegVideoDecoder::ScheduleDueFrames() {
     NativeVideoFrame frameToPublish;
     bool hasFrame = false;
+    std::chrono::milliseconds publishedPts{0};
     bool firstPublishedFrame = false;
     bool seekPrerollReleased = false;
     std::size_t publishedQueueDepth = 0;
@@ -5991,11 +5973,15 @@ void FfmpegVideoDecoder::ScheduleDueFrames() {
             ++stats_.rendered;
             firstPublishedFrame = stats_.rendered == 1;
             publishedClockPosition = clock.position;
-            latestFrame_ = frameToPublish;
+            publishedPts = frameToPublish.pts;
+            ReplaceLatestLocked(std::make_shared<const NativeVideoFrame>(std::move(frameToPublish)));
             UpdateBufferedStatsLocked();
-            UpdateSeekRecoveryAfterPublishLocked(frameToPublish.pts, std::chrono::steady_clock::now());
+            UpdateSeekRecoveryAfterPublishLocked(publishedPts, std::chrono::steady_clock::now());
             UpdateNetworkRebufferStateLocked();
             publishedQueueDepth = stats_.queueDepth;
+            // Post asynchronously before DrainQueuedFrames can observe an
+            // empty queue and report EOF. Readers use the independent snapshot.
+            NotifyFrameReady();
         }
     }
 
@@ -6015,11 +6001,10 @@ void FfmpegVideoDecoder::ScheduleDueFrames() {
         if (firstPublishedFrame) {
             LogThread(LogLevel::Debug,
                       L"decoder",
-                      L"schedule_publish_first pts_ms=" + std::to_wstring(frameToPublish.pts.count()) +
+                      L"schedule_publish_first pts_ms=" + std::to_wstring(publishedPts.count()) +
                           L" clock_ms=" + std::to_wstring(publishedClockPosition.count()) +
                           L" queue_depth=" + std::to_wstring(publishedQueueDepth));
         }
-        NotifyFrameReady();
     }
 }
 

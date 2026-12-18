@@ -441,6 +441,10 @@ void MainWindow::QueueGpuFullscreenUiOverlay(const bool forceImmediatePresent) {
         gpuFullscreenUiOverlayActive_ = false;
         return;
     }
+    if (!gpuFullscreenUiOverlayActive_ &&
+        (!fullscreen_ || (fullscreenTransportAmount_ <= 0.001 && fullscreenTransportTarget_ <= 0.0))) {
+        return;
+    }
     const auto snapshot = controller_.Snapshot();
     const bool videoFramesAdvancing =
         snapshot.state == PlaybackState::Playing &&
@@ -450,7 +454,7 @@ void MainWindow::QueueGpuFullscreenUiOverlay(const bool forceImmediatePresent) {
     const bool requestImmediatePresent = forceImmediatePresent || !videoFramesAdvancing;
     const double transportOpacity = std::clamp(fullscreenTransportAmount_, 0.0, 1.0);
     if (!UsesGpuFullscreenUiOverlay() ||
-        fullscreenTransportAmount_ <= 0.01 ||
+        (fullscreenTransportAmount_ <= 0.001 && fullscreenTransportTarget_ <= 0.0) ||
         RectWidth(transportBar_) <= 0 ||
         RectHeight(transportBar_) <= 0) {
         if (gpuFullscreenUiOverlayActive_) {
@@ -500,6 +504,15 @@ void MainWindow::QueueGpuFullscreenUiOverlay(const bool forceImmediatePresent) {
     POINT oldOrigin{};
     SetViewportOrgEx(memoryDc, -clippedBounds.left, -clippedBounds.top, &oldOrigin);
 
+    const double pauseGlyph = snapshot.state == PlaybackState::Playing ? 1.0 : 0.0;
+    if (!gpuFullscreenUiOverlayActive_) {
+        playPauseMotion_ = {pauseGlyph, pauseGlyph, pauseGlyph};
+    } else if (playPauseMotion_.target != pauseGlyph) {
+        playPauseMotion_.startAmount = playPauseMotion_.amount;
+        playPauseMotion_.target = pauseGlyph;
+        playPauseMotion_.startedAt = std::chrono::steady_clock::now();
+        StartUiAnimationTimer();
+    }
     fullscreenTransportAmount_ = 1.0;
     DrawTransport(memoryDc, snapshot);
     DrawButtons(memoryDc, snapshot);
@@ -539,14 +552,13 @@ void MainWindow::QueueGpuFullscreenSubtitleMenuOverlay(const bool forceImmediate
         return;
     }
 
-    const double menuOpacity = std::clamp(subtitleMenuAmount_, 0.0, 1.0);
     const bool menuVisible = UsesGpuFullscreenUiOverlay() &&
-                             (subtitleMenuTarget_ > 0.0 || menuOpacity > 0.01) &&
+                             (subtitleMenuTarget_ > 0.0 || subtitleMenuAmount_ > 0.01) &&
                              RectWidth(subtitleMenu_) > 0 &&
                              RectHeight(subtitleMenu_) > 0;
     if (!menuVisible) {
         if (gpuFullscreenSubtitleMenuOverlayActive_) {
-            d3dRenderer_->ConfigureUiMenuOverlay(nullptr, forceImmediatePresent);
+            d3dRenderer_->ConfigureUiMenuOverlay(nullptr, {}, forceImmediatePresent);
             gpuFullscreenSubtitleMenuOverlayActive_ = false;
         }
         return;
@@ -617,23 +629,14 @@ void MainWindow::QueueGpuFullscreenSubtitleMenuOverlay(const bool forceImmediate
     overlay->destinationX = clippedBounds.left - hostBounds.left;
     overlay->destinationY = clippedBounds.top - hostBounds.top;
     overlay->alphaFromRgb = true;
-    overlay->opacity = static_cast<float>(menuOpacity);
     overlay->bgraPremultiplied = std::move(pixels);
     d3dRenderer_->ConfigureUiMenuOverlay(std::move(overlay),
+                                         GpuFullscreenSubtitleMenuPresentation(),
                                          forceImmediatePresent || !videoFramesAdvancing);
     gpuFullscreenSubtitleMenuOverlayActive_ = true;
-    UpdateGpuFullscreenSubtitleMenuPresentation(forceImmediatePresent);
 }
 
-void MainWindow::UpdateGpuFullscreenSubtitleMenuPresentation(const bool forceImmediatePresent) {
-    if (!d3dRenderer_ ||
-        !gpuFullscreenSubtitleMenuOverlayActive_ ||
-        !UsesGpuFullscreenUiOverlay() ||
-        RectWidth(subtitleMenu_) <= 0 ||
-        RectHeight(subtitleMenu_) <= 0) {
-        return;
-    }
-
+UiMenuPresentation MainWindow::GpuFullscreenSubtitleMenuPresentation() const {
     const double amount = std::clamp(subtitleMenuAmount_, 0.0, 1.0);
     RECT presentationBounds = subtitleMenu_;
     const RECT toggle = SubtitleMenuToggleRect();
@@ -651,8 +654,24 @@ void MainWindow::UpdateGpuFullscreenSubtitleMenuPresentation(const bool forceImm
     const int displayWidth = std::max(1, RectWidth(presentationBounds));
     const int displayHeight = std::max(1, RectHeight(presentationBounds));
     const RECT hostBounds = PlaybackSurfaceBounds();
-    const int destinationX = presentationBounds.left - hostBounds.left;
-    const int destinationY = presentationBounds.top - hostBounds.top;
+    const int offset = Scale(subtitleMenuTarget_ > 0.0 ? 8 : 4);
+    return {
+        static_cast<int>(presentationBounds.left - hostBounds.left),
+        static_cast<int>(presentationBounds.top - hostBounds.top),
+        displayWidth,
+        displayHeight,
+        static_cast<float>(subtitleContentAmount_),
+        static_cast<float>((1.0 - subtitleContentAmount_) * offset),
+        static_cast<float>(RectHeight(SubtitleMenuFooterRect())),
+        static_cast<float>(Scale(7) + (Scale(12) - Scale(7)) * amount)
+    };
+}
+
+void MainWindow::UpdateGpuFullscreenSubtitleMenuPresentation() {
+    if (!d3dRenderer_ || !gpuFullscreenSubtitleMenuOverlayActive_ ||
+        !UsesGpuFullscreenUiOverlay() || !HasArea(subtitleMenu_)) {
+        return;
+    }
 
     const auto snapshot = controller_.Snapshot();
     const bool videoFramesAdvancing =
@@ -660,13 +679,8 @@ void MainWindow::UpdateGpuFullscreenSubtitleMenuPresentation(const bool forceImm
         nativeVideoDecoder_ &&
         nativeVideoDecoder_->IsRunning() &&
         !nativeVideoDecoder_->Stats().buffering;
-    d3dRenderer_->ConfigureUiMenuOverlayPresentation(
-        destinationX,
-        destinationY,
-        displayWidth,
-        displayHeight,
-        static_cast<float>(amount),
-        forceImmediatePresent || !videoFramesAdvancing);
+    d3dRenderer_->ConfigureUiMenuOverlayPresentation(GpuFullscreenSubtitleMenuPresentation(),
+                                                     !videoFramesAdvancing);
 }
 
 void MainWindow::RenderBufferingHudOverlay(const NativeVideoQueueStats& stats) {
@@ -1009,9 +1023,9 @@ void MainWindow::DrawButtons(HDC hdc, const PlaybackSessionSnapshot& snapshot) c
             return bounds;
         }
 
-        const int hoverGrow = static_cast<int>(std::round(Scale(1) * hover));
-        const int pressInsetX = static_cast<int>(std::round(std::max(1.0, width * 0.006) * press));
-        const int pressInsetY = static_cast<int>(std::round(std::max(1.0, height * 0.012) * press));
+        const int hoverGrow = static_cast<int>(std::round(Scale(2) * hover));
+        const int pressInsetX = static_cast<int>(std::round(std::max(1.0, width * 0.075) * press));
+        const int pressInsetY = static_cast<int>(std::round(std::max(1.0, height * 0.075) * press));
         InflateRect(&bounds, hoverGrow - pressInsetX, hoverGrow - pressInsetY);
         OffsetRect(&bounds,
                    0,
@@ -1027,10 +1041,7 @@ void MainWindow::DrawButtons(HDC hdc, const PlaybackSessionSnapshot& snapshot) c
             button.command == Command::SubtitleMenu &&
             (subtitleMenuTarget_ > 0.0 || subtitleMenuAmount_ > 0.01)) {
             // Match the WebUI popover: its transport button becomes a blank
-            // layout placeholder while the separately layered top icon owns
-            // both visuals and interaction. Drawing the selected native
-            // button here lets its accent fill bleed through the translucent
-            // GPU menu footer.
+            // layout placeholder while the menu footer draws the icon.
             continue;
         }
         const bool hovered = button.enabled && static_cast<int>(index) == hoveredButton_;
@@ -1039,7 +1050,23 @@ void MainWindow::DrawButtons(HDC hdc, const PlaybackSessionSnapshot& snapshot) c
         const bool visuallyHovered = hovered || hoverMotion > 0.02;
         const RECT bounds = visualButtonBounds(button.bounds, hoverMotion, pressMotion);
 
+        if (UsesGpuFullscreenUiOverlay() && button.kind == ButtonKind::TransportPrimary) {
+            const COLORREF fill = BlendColor(RGB(247, 247, 249), RGB(255, 150, 123), hoverMotion);
+            FillRoundRect(hdc, bounds, fade(fill), RectHeight(bounds) / 2);
+            const double pause = playPauseMotion_.amount;
+            const double strength = std::abs(2.0 * pause - 1.0);
+            const int inset = static_cast<int>(std::round(RectHeight(bounds) * (0.34 - 0.09 * strength)));
+            iconPainter_.Draw(hdc, pause > 0.5 ? IconKind::Pause : IconKind::Play,
+                              DeflateRectCopy(bounds, inset, inset), fade(BlendColor(fill, RGB(17, 18, 21), strength)));
+            continue;
+        }
+
         if (button.kind == ButtonKind::TransportIcon || button.kind == ButtonKind::TransportLabel) {
+            if (UsesGpuFullscreenUiOverlay() && button.kind == ButtonKind::TransportIcon) {
+                const auto color = BlendColor(RGB(230, 232, 236), RGB(255, 148, 118), hoverMotion);
+                iconPainter_.Draw(hdc, button.icon, DeflateRectCopy(bounds, Scale(6), Scale(6)), fade(color));
+                continue;
+            }
             const int radius = Scale(7);
             const COLORREF fill = button.selected
                                       ? BlendColor(palette_.accentSoft, palette_.surfaceRaised, 0.12)
@@ -1475,25 +1502,26 @@ void MainWindow::DrawTransport(HDC hdc, const PlaybackSessionSnapshot& snapshot)
         return FadeForOpacity(color, opacity);
     };
 
-    FillRoundRect(hdc, transportBar_, fade(palette_.surface), Scale(12));
-    StrokeRoundRect(hdc, transportBar_, fade(palette_.border), Scale(12));
-    DrawSurfaceRim(hdc,
-                   transportBar_,
-                   fade(BlendColor(palette_.surface, palette_.text, 0.10)),
-                   fade(BlendColor(palette_.border, palette_.info, 0.20)),
-                   fade(BlendColor(palette_.border, palette_.accent, 0.15)),
-                   Scale(14));
+    const bool cinema = UsesGpuFullscreenUiOverlay();
+    if (!cinema) {
+        FillRoundRect(hdc, transportBar_, fade(palette_.surface), Scale(12));
+        StrokeRoundRect(hdc, transportBar_, fade(palette_.border), Scale(12));
+        DrawSurfaceRim(hdc, transportBar_,
+                       fade(BlendColor(palette_.surface, palette_.text, 0.10)),
+                       fade(BlendColor(palette_.border, palette_.info, 0.20)),
+                       fade(BlendColor(palette_.border, palette_.accent, 0.15)), Scale(14));
+    }
 
     const bool compactBar = RectHeight(transportBar_) <= Scale(82);
     const int horizontalInset = compactBar ? Scale(18) : Scale(24);
-    HFONT monoFont = CreateMonoFont(Scale(11));
+    HFONT monoFont = CreateMonoFont(Scale(cinema ? 13 : 11));
 
     const double progressHover = std::clamp(progressHoverAmount_, 0.0, 1.0);
     const int progressGrow = static_cast<int>(std::round(Scale(3) * progressHover));
     RECT progressTrack = progress_;
     progressTrack.top -= progressGrow;
     progressTrack.bottom += progressGrow;
-    const COLORREF trackColor = BlendColor(palette_.track, BlendColor(palette_.accentSoft, palette_.accent, 0.18), 0.55 * progressHover);
+    const COLORREF trackColor = cinema ? RGB(76, 78, 82) : BlendColor(palette_.track, BlendColor(palette_.accentSoft, palette_.accent, 0.18), 0.55 * progressHover);
     FillRoundRect(hdc, progressTrack, fade(trackColor), Scale(3 + static_cast<int>(std::round(2.0 * progressHover))));
     double progressRatio = 0.0;
     std::wstring durationText = L"0:00";
@@ -1532,7 +1560,7 @@ void MainWindow::DrawTransport(HDC hdc, const PlaybackSessionSnapshot& snapshot)
                                                progressRight + minVisibleBufferWidth));
         FillRoundRect(hdc,
                       bufferedFill,
-                      fade(BlendColor(palette_.success, palette_.info, 0.28 + 0.12 * progressHover)),
+                      fade(cinema ? RGB(121, 124, 130) : BlendColor(palette_.success, palette_.info, 0.28 + 0.12 * progressHover)),
                       Scale(3 + static_cast<int>(std::round(2.0 * progressHover))));
     }
 
@@ -1541,11 +1569,34 @@ void MainWindow::DrawTransport(HDC hdc, const PlaybackSessionSnapshot& snapshot)
     if (RectWidth(progressFill) > 0) {
         FillRoundRect(hdc,
                       progressFill,
-                      fade(BlendColor(palette_.accent, RGB(255, 244, 240), 0.16 * progressHover)),
+                      fade(BlendColor(cinema ? RGB(255, 137, 106) : palette_.accent, RGB(255, 244, 240), 0.16 * progressHover)),
                       Scale(3 + static_cast<int>(std::round(2.0 * progressHover))));
     }
 
     const int knobX = progressTrack.left + static_cast<int>(RectWidth(progressTrack) * progressRatio);
+    if (cinema) {
+        const int cy = progress_.top + RectHeight(progress_) / 2;
+        const int radius = Scale(6) + static_cast<int>(std::round(Scale(2) * progressHover));
+        FillRoundRect(hdc, MakeRect(knobX - radius, cy - radius, knobX + radius, cy + radius),
+                      fade(RGB(255, 137, 106)), radius);
+        if (snapshot.media) {
+            const auto& media = *snapshot.media;
+            const bool compact = RectHeight(transportBar_) < Scale(200);
+            const int baseline = cy - Scale(16);
+            HFONT titleFont = CreateUiFont(Scale(compact ? 19 : 28), FW_SEMIBOLD);
+            const std::wstring title = libraryPlaybackTitle_.empty() ? media.displayName : libraryPlaybackTitle_;
+            DrawTextInRect(hdc, title.substr(0, title.find(L'?')),
+                           MakeRect(progress_.left, transportBar_.top, progress_.right - Scale(190), baseline),
+                           titleFont, fade(palette_.text), DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+            DeleteObject(titleFont);
+            DrawTextInRect(hdc, FormatTimecode(displayPosition) + L"  /  " + durationText,
+                           MakeRect(progress_.left, transportBar_.top, progress_.right, baseline),
+                           monoFont, fade(palette_.text), DT_RIGHT | DT_BOTTOM | DT_SINGLELINE);
+        }
+        DrawVolumeSlider(hdc, snapshot);
+        DeleteObject(monoFont);
+        return;
+    }
     const int knobRadius = Scale(4) + static_cast<int>(std::round(Scale(2) * progressHover));
     RECT knob = MakeRect(knobX - knobRadius, progress_.top - knobRadius, knobX + knobRadius, progress_.bottom + knobRadius);
     FillRoundRect(hdc, knob, fade(RGB(255, 244, 240)), knobRadius);
@@ -1677,21 +1728,21 @@ void MainWindow::DrawSubtitleMenu(HDC hdc, const PlaybackSessionSnapshot& snapsh
 
     // Keep the native fullscreen menu on the same visual tokens as the
     // windowed WebUI popover in styles.css.
-    const COLORREF panel = RGB(5, 9, 14);
-    const COLORREF panelSoft = RGB(3, 6, 10);
-    const COLORREF panelLine = RGB(23, 30, 39);
-    const COLORREF panelLineStrong = RGB(38, 49, 63);
-    const COLORREF panelRaised = RGB(10, 17, 24);
+    const COLORREF panel = RGB(21, 23, 27);
+    const COLORREF panelSoft = RGB(17, 18, 22);
+    const COLORREF panelLine = RGB(38, 40, 44);
+    const COLORREF panelLineStrong = RGB(59, 61, 64);
+    const COLORREF panelRaised = RGB(34, 37, 43);
     const COLORREF panelMuted = RGB(152, 161, 175);
     const COLORREF panelDim = RGB(104, 113, 127);
     const COLORREF panelText = RGB(238, 241, 245);
-    const COLORREF panelAccent = RGB(223, 118, 95);
+    const COLORREF panelAccent = RGB(255, 137, 106);
     const COLORREF panelAccentStrong = RGB(255, 150, 123);
     const RECT footer = SubtitleMenuFooterRect();
     const RECT toggle = SubtitleMenuToggleRect();
 
-    FillRoundRect(hdc, subtitleMenu_, fade(panel), Scale(8));
-    StrokeRoundRect(hdc, subtitleMenu_, fade(BlendColor(panelLine, panelText, 0.08)), Scale(8));
+    FillRoundRect(hdc, subtitleMenu_, fade(panel), Scale(12));
+    StrokeRoundRect(hdc, subtitleMenu_, fade(BlendColor(panelLine, panelText, 0.08)), Scale(12));
     DrawSurfaceRim(hdc,
                    subtitleMenu_,
                    fade(BlendColor(panel, panelText, 0.14)),

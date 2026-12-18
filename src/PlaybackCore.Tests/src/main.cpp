@@ -1,13 +1,21 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
 
 #include "AnvilPlayer/Playback/PlayerController.h"
 #include "AnvilPlayer/Playback/PlaybackPlan.h"
 #include "AnvilPlayer/App/color_metadata_util.h"
+#include "AnvilPlayer/App/display_hdr.h"
 #include "AnvilPlayer/App/emby_report_relay.h"
 #include "AnvilPlayer/App/frame_interpolation_policy.h"
 #include "AnvilPlayer/App/playback_timing_math.h"
 #include "AnvilPlayer/App/software_yuv_upload_layout.h"
+#include "AnvilPlayer/App/software_yuv_frame.h"
+#include "AnvilPlayer/App/yuv_sampling.h"
+#include "AnvilPlayer/App/subtitle_band.h"
+#include "AnvilPlayer/App/ui_animation_math.h"
 #include "AnvilPlayer/App/video_texture_sampling_math.h"
 
 extern "C" {
@@ -38,6 +46,115 @@ namespace {
 
 void AssertNear(const float actual, const float expected) {
     assert(std::abs(actual - expected) < 0.000001f);
+}
+
+void TestDisplayHdrRestoresEachOriginalAcrossVideos() {
+    using namespace anvil::app;
+    const DisplayHdrTarget first{{1, 0}, 7};
+    const DisplayHdrTarget second{{2, 0}, 7};
+    const DisplayHdrTarget unsupported{{1, 0}, 8};
+    DisplayHdrSession session;
+    const auto confirm = [](DisplayHdrChange& change) {
+        change.accepted = true;
+        change.confirmed = true;
+    };
+    int batches = 0;
+    session.Match({{first, false, true}, {second, true, true}, {unsupported, false, false},
+                   {first, false, true}}, true, [&](auto& changes) {
+        ++batches;
+        assert(changes.size() == 1 && changes[0].target == first && changes[0].enabled);
+        confirm(changes[0]);
+    });
+    assert(session.Active());
+    assert(session.Tracks(first) && session.Tracks(second));
+    assert(!session.Tracks(unsupported));
+    session.Match({{second, true, true}, {first, true, true}}, true, [](auto&) { assert(false); });
+    session.Match({{second, true, true}, {first, true, true}}, false, [&](auto& changes) {
+        ++batches;
+        assert(changes.size() == 2);
+        for (auto& change : changes) {
+            assert(!change.enabled);
+            confirm(change);
+        }
+    });
+    session.Restore([&](auto& changes) {
+        ++batches;
+        assert(changes.size() == 2);
+        assert(changes[0].target == first && !changes[0].enabled);
+        assert(changes[1].target == second && changes[1].enabled);
+        for (auto& change : changes) confirm(change);
+    });
+    assert(!session.Active());
+    assert(!session.Tracks(first) && !session.Tracks(second));
+    assert(batches == 3);
+    session.Restore([](auto&) { assert(false); });
+}
+
+void TestDisplayHdrPartialFailureAndRestoreRetry() {
+    using namespace anvil::app;
+    const DisplayHdrTarget failed{{1, 0}, 1};
+    const DisplayHdrTarget delayed{{1, 0}, 2};
+    const DisplayHdrTarget matched{{1, 0}, 3};
+    const DisplayHdrTarget unchanged{{1, 0}, 4};
+    DisplayHdrSession session;
+    session.Match({{failed, true, true}, {delayed, true, true},
+                   {matched, true, true}, {unchanged, false, true}}, false, [](auto& changes) {
+        assert(changes.size() == 3);
+        changes[1].accepted = true;
+        changes[2].accepted = changes[2].confirmed = true;
+    });
+    int attempts = 0;
+    session.Restore([&](auto& changes) {
+        ++attempts;
+        assert(changes.size() == 2);
+        assert(changes[0].target == delayed && changes[0].enabled);
+        assert(changes[1].target == matched && changes[1].enabled);
+        changes[1].confirmed = true;
+    });
+    assert(session.Tracks(delayed) && !session.Tracks(matched) && !session.Tracks(failed));
+    session.Restore([&](auto& changes) {
+        ++attempts;
+        assert(changes.size() == 1 && changes[0].target == delayed && changes[0].enabled);
+        changes[0].confirmed = true;
+    });
+    assert(attempts == 2);
+    session.Restore([](auto&) { assert(false); });
+}
+
+void TestButtonPressRetargetsWithoutJumping() {
+    using namespace std::chrono_literals;
+    using namespace anvil::app;
+    const auto start = std::chrono::steady_clock::time_point{} + 1s;
+    UiMotionValue press{0.0, 0.0, 0.0, start};
+    bool done = true;
+    UpdateButtonPress(press, start + 25ms, done);
+    assert(!done && press.amount > 0.5 && press.amount < 1.0);
+    UpdateButtonPress(press, start + 55ms, done);
+    assert(!done && press.amount == 1.0);
+    UpdateButtonPress(press, start + 110ms, done);
+    const double partial = press.amount;
+    assert(!done && partial > 0.0 && partial < 1.0);
+    press.startAmount = partial;
+    press.startedAt = start + 110ms;
+    UpdateButtonPress(press, start + 110ms, done);
+    assert(!done && press.amount == partial);
+    UpdateButtonPress(press, start + 330ms, done);
+    assert(done && press.amount == 0.0);
+}
+
+void TestSubtitleMenuContentTiming() {
+    using namespace std::chrono_literals;
+    using anvil::app::SubtitleContentAmount;
+    assert(SubtitleContentAmount(0ms, true, 0.0) == 0.0);
+    assert(SubtitleContentAmount(258ms, true, 0.0) == 0.0);
+    const double opening = SubtitleContentAmount(310ms, true, 0.0);
+    assert(opening > 0.0 && opening < 1.0);
+    assert(SubtitleContentAmount(560ms, true, 0.0) < 1.0);
+    assert(SubtitleContentAmount(610ms, true, 0.0) == 1.0);
+    assert(SubtitleContentAmount(0ms, false, opening) == opening);
+    assert(SubtitleContentAmount(80ms, false, opening) < opening);
+    assert(SubtitleContentAmount(160ms, false, 1.0) == 0.0);
+    assert(SubtitleContentAmount(260ms, false, 1.0) == 0.0);
 }
 
 void TestEmbyReportRelaySurvivesLostDeliveryUntilMatchingAck() {
@@ -73,6 +190,19 @@ void TestEmbyReportRelaySurvivesLostDeliveryUntilMatchingAck() {
     assert(!relay.HasPending());
 }
 
+void TestSubtitleBandKeepsOutlineInsideSurface() {
+    using anvil::app::BuildSubtitleBand;
+    const auto oneLine = BuildSubtitleBand(2160, 1982.5f, 54.5f);
+    assert(oneLine.top == 1978 && oneLine.height == 128);
+    const auto multiLine = BuildSubtitleBand(2160, 1890.5f, 142.5f);
+    assert(multiLine.height == 256 && multiLine.top + multiLine.height <= 2160);
+    const auto bottom = BuildSubtitleBand(1080, 1070.0f, 40.0f);
+    assert(bottom.top + bottom.height == 1080);
+    const auto top = BuildSubtitleBand(64, -10.0f, 60.0f);
+    assert(top.top == 0 && top.height == 64);
+    assert(BuildSubtitleBand(0, 0.0f, 0.0f).height == 0);
+}
+
 void TestVideoTextureSamplingRegion() {
     const auto padded = anvil::app::BuildVideoTextureSamplingRegion(3832, 1592, 3840, 1664);
     assert(padded.valid);
@@ -103,6 +233,190 @@ void TestVideoTextureSamplingRegion() {
     assert(!anvil::app::BuildVideoTextureSamplingRegion(3840, 2160, 3839, 2160).valid);
     assert(!anvil::app::BuildVideoTextureSamplingRegion(0, 2160, 3840, 2160).valid);
     assert(!anvil::app::BuildVideoTextureSamplingRegion(3840, 2160, 3840, 2160, -1, 0).valid);
+}
+
+void TestSoftware420Upload() {
+    using namespace anvil::app;
+    // Non-vector-aligned tail, FFmpeg padding and bottom-up presentation.
+    for (const auto format : {AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUV420P10LE,
+                              AV_PIX_FMT_NV12, AV_PIX_FMT_P010LE}) {
+        AVFrame* frame = av_frame_alloc();
+        assert(frame);
+        frame->format = format;
+        frame->width = 38;
+        frame->height = 6;
+        const int result = av_frame_get_buffer(frame, 64);
+        assert(result == 0);
+        const auto layout = InspectSoftware420(*frame);
+        const bool ten = format == AV_PIX_FMT_P010LE || format == AV_PIX_FMT_YUV420P10LE;
+        const bool planar = format == AV_PIX_FMT_YUV420P || format == AV_PIX_FMT_YUV420P10LE;
+        const int bytes = ten ? 2 : 1;
+        assert(layout.planar == planar && layout.bitDepth == (ten ? 10 : 8));
+        assert(layout.rowBytes == frame->width * bytes && layout.retainedBytes >= 38u * 9 * bytes);
+        const auto code = [ten](int plane, int row, int x) {
+            return (plane * 303 + row * 79 + x * 17) & (ten ? 1023 : 255);
+        };
+        for (int plane = 0; plane < 3; ++plane) {
+            const int index = planar ? plane : std::min(plane, 1);
+            for (int row = 0; row < (plane ? 3 : 6); ++row) {
+                for (int x = 0; x < (plane ? 19 : 38); ++x) {
+                    const int column = planar || !plane ? x : 2 * x + plane - 1;
+                    auto* p = frame->data[index] + row * frame->linesize[index] + column * bytes;
+                    const int value = code(plane, row, x) << (format == AV_PIX_FMT_P010LE ? 6 : 0);
+                    p[0] = static_cast<uint8_t>(value);
+                    if (ten) p[1] = static_cast<uint8_t>(value >> 8);
+                }
+            }
+        }
+        for (int index = 0; index < (planar ? 3 : 2); ++index) {
+            frame->data[index] += (index ? 2 : 5) * frame->linesize[index];
+            frame->linesize[index] *= -1;
+        }
+        assert(InspectSoftware420(*frame).bitDepth == layout.bitDepth);
+        constexpr int pitch = 96;
+        std::vector<uint8_t> upload(pitch * 9, 0xa5);
+        WriteSoftware420(*frame, layout, upload.data(), pitch, upload.data() + 6 * pitch, pitch);
+        for (int row = 0; row < 9; ++row) {
+            const auto* p = upload.data() + pitch * row;
+            for (int x = 0; x < 38; ++x) {
+                const int expected = row < 6 ? code(0, 5 - row, x) : code(1 + x % 2, 8 - row, x / 2);
+                const int packed = ten ? p[2*x] | (p[2*x+1] << 8) : p[x];
+                assert(packed == (ten ? expected << 6 : expected));
+            }
+            for (int x = layout.rowBytes; x < pitch; ++x) assert(p[x] == 0xa5);
+        }
+        frame->crop_right = 1;
+        assert(!InspectSoftware420(*frame).bitDepth);
+        frame->crop_right = 0;
+        frame->linesize[1] = 1;
+        assert(!InspectSoftware420(*frame).bitDepth);
+        frame->linesize[1] = -100000;
+        assert(!InspectSoftware420(*frame).bitDepth);
+        av_frame_free(&frame);
+    }
+}
+
+void TestYuvChromaSiting() {
+    float sampling[4]{};
+    anvil::app::FillYuvSampling(sampling, 1920, 1088, AVCHROMA_LOC_CENTER);
+    AssertNear(sampling[2], 0.0f);
+    AssertNear(sampling[3], 0.0f);
+    anvil::app::FillYuvSampling(sampling, 1920, 1088, AVCHROMA_LOC_LEFT);
+    AssertNear(sampling[2], 0.5f / 1920);
+    AssertNear(sampling[3], 0.0f);
+    anvil::app::FillYuvSampling(sampling, 1920, 1088, AVCHROMA_LOC_TOPLEFT);
+    AssertNear(sampling[3], 0.5f / 1088);
+    anvil::app::FillYuvSampling(sampling, 1920, 1088, AVCHROMA_LOC_BOTTOM);
+    AssertNear(sampling[2], 0.0f);
+    AssertNear(sampling[3], -0.5f / 1088);
+}
+
+void TestYuvShaderConversion() {
+    // WARP makes the shader regression deterministic on machines without a
+    // discrete GPU. Use the exact shader source used by graphics and compute.
+    using Microsoft::WRL::ComPtr;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    const auto check = [](HRESULT result) {
+        if (FAILED(result)) {
+            std::cerr << "YUV shader test failed, HRESULT = " << result << '\n';
+            std::abort();
+        }
+    };
+    check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+                            D3D11_SDK_VERSION, &device, nullptr, &context));
+    const std::string shader = std::string(anvil::app::kYuvSamplingHlsl) + R"(
+RWBuffer<float4> results : register(u0);
+Texture2DArray<float> luma : register(t0);
+Texture2DArray<float2> chroma : register(t1);
+SamplerState clampLinear : register(s0);
+[numthreads(1,1,1)]
+void main() {
+    uint4 nv12 = uint4(1,0,1,0);
+    uint4 wide = uint4(1,0,1,1);
+    results[0] = float4(yuv_to_rgb(16.0/255, 128.0/255, nv12), 1);
+    results[1] = float4(yuv_to_rgb(235.0/255, 128.0/255, nv12), 1);
+    results[2] = float4(yuv_to_rgb(4096.0/65535, 32768.0/65535, wide), 1);
+    results[3] = float4(yuv_to_rgb(60160.0/65535, 32768.0/65535, wide), 1);
+    results[4] = float4(yuv_to_rgb(32128.0/65535, 32768.0/65535, wide), 1);
+    wide.y = 1;
+    results[5] = float4(yuv_to_rgb(65472.0/65535, 32768.0/65535, wide), 1);
+    wide.y = 3;
+    results[6] = float4(yuv_to_rgb(1, 32768.0/65535, wide), 1);
+    float4 visible = float4(0,0,0.5,1);
+    float4 sampling = float4(1.0/8,1.0/4,0,0);
+    results[7] = float4(sample_yuv420(luma, chroma, clampLinear, float2(0.25,0.5),
+                                      visible, sampling, float2(0.5,1), nv12), 1);
+    results[8] = float4(sample_yuv420(luma, chroma, clampLinear, float2(0.499,0.25),
+                                      visible, sampling, float2(0.01,0.01), nv12), 1);
+})";
+    ComPtr<ID3DBlob> compiled;
+    check(D3DCompile(shader.data(), shader.size(), nullptr, nullptr, nullptr, "main",
+                     "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &compiled, nullptr));
+    ComPtr<ID3D11ComputeShader> compute;
+    check(device->CreateComputeShader(compiled->GetBufferPointer(), compiled->GetBufferSize(),
+                                      nullptr, &compute));
+    context->CSSetShader(compute.Get(), nullptr, 0);
+    constexpr float expected[]{0, 1, 0, 1, 0.5f, 1, 1, 0.5f, 1};
+    D3D11_BUFFER_DESC buffer{};
+    buffer.ByteWidth = sizeof(expected) * 4;
+    buffer.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    ComPtr<ID3D11Buffer> output, readback;
+    check(device->CreateBuffer(&buffer, nullptr, &output));
+    buffer.Usage = D3D11_USAGE_STAGING;
+    buffer.BindFlags = 0;
+    buffer.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    check(device->CreateBuffer(&buffer, nullptr, &readback));
+    D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+    view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+    view.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    view.Buffer.NumElements = static_cast<UINT>(std::size(expected));
+    ComPtr<ID3D11UnorderedAccessView> destination;
+    check(device->CreateUnorderedAccessView(output.Get(), &view, &destination));
+    context->CSSetUnorderedAccessViews(0, 1, destination.GetAddressOf(), nullptr);
+
+    // Each row is white, black, black, white, then four padding pixels.
+    // A single bilinear fetch would miss both white columns at 4:1.
+    for (UINT plane = 0; plane < 2; ++plane) {
+        uint8_t bytes[32]{};
+        for (UINT i = 0; i < 32; ++i) {
+            bytes[i] = plane ? (i % 8 < 4 ? 128 : 0) : (i % 8 == 0 || i % 8 == 3 ? 235 : 16);
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = 8u >> plane;
+        desc.Height = 4u >> plane;
+        desc.ArraySize = desc.MipLevels = desc.SampleDesc.Count = 1;
+        desc.Format = plane ? DXGI_FORMAT_R8G8_UNORM : DXGI_FORMAT_R8_UNORM;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        const D3D11_SUBRESOURCE_DATA init{bytes, 8, 0};
+        ComPtr<ID3D11Texture2D> texture;
+        check(device->CreateTexture2D(&desc, &init, &texture));
+        D3D11_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+        srv.Texture2DArray.ArraySize = srv.Texture2DArray.MipLevels = 1;
+        srv.Format = desc.Format;
+        ComPtr<ID3D11ShaderResourceView> source;
+        check(device->CreateShaderResourceView(texture.Get(), &srv, &source));
+        context->CSSetShaderResources(plane, 1, source.GetAddressOf());
+    }
+    D3D11_SAMPLER_DESC samplerDesc{};
+    samplerDesc.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    samplerDesc.AddressU = samplerDesc.AddressV = samplerDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+    samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+    ComPtr<ID3D11SamplerState> sampler;
+    check(device->CreateSamplerState(&samplerDesc, &sampler));
+    context->CSSetSamplers(0, 1, sampler.GetAddressOf());
+    context->Dispatch(1, 1, 1);
+    context->CopyResource(readback.Get(), output.Get());
+    D3D11_MAPPED_SUBRESOURCE mapping{};
+    check(context->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapping));
+    const auto* pixels = static_cast<const float*>(mapping.pData);
+    for (std::size_t i = 0; i < std::size(expected); ++i) {
+        for (int channel = 0; channel < 3; ++channel) {
+            assert(std::abs(pixels[4 * i + channel] - expected[i]) < 0.0001f);
+        }
+    }
+    context->Unmap(readback.Get(), 0);
 }
 
 void TestSoftwareYuvUploadLayoutContract() {
@@ -885,9 +1199,17 @@ void TestHdr10PlusFrameMetadataExtraction() {
 }  // namespace
 
 int main() {
+    TestDisplayHdrRestoresEachOriginalAcrossVideos();
+    TestDisplayHdrPartialFailureAndRestoreRetry();
+    TestButtonPressRetargetsWithoutJumping();
+    TestSubtitleMenuContentTiming();
     TestEmbyReportRelaySurvivesLostDeliveryUntilMatchingAck();
     TestVideoTextureSamplingRegion();
+    TestSubtitleBandKeepsOutlineInsideSurface();
     TestSoftwareYuvUploadLayoutContract();
+    TestSoftware420Upload();
+    TestYuvChromaSiting();
+    TestYuvShaderConversion();
     TestWasapiEndpointClockMath();
     TestNetworkRebufferPolicyHysteresis();
     TestFixed2xInterpolationRespectsRefreshCeiling();

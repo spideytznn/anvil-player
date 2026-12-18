@@ -1,5 +1,7 @@
 import { Trash2, Unlink, X } from 'lucide-react'
 import type { MediaItem } from '../manager/types'
+import { m } from 'motion/react'
+import { fade, reveal } from '../motion'
 import type { UiLanguage } from '../uiSettings'
 
 interface MetadataDeleteDialogProps {
@@ -14,8 +16,8 @@ export function MetadataDeleteDialog(props: MetadataDeleteDialogProps): JSX.Elem
   const zh = props.language === 'zh'
   const canDissolve = props.item.type === 'series' || Boolean(props.item.versions?.length || props.item.seasons?.length || props.item.episodes?.length)
   return (
-    <div className="library-metadata-delete-backdrop" role="presentation" onMouseDown={props.onClose}>
-      <section className="library-metadata-delete-dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
+    <m.div {...fade} className="library-metadata-delete-backdrop" role="presentation" onMouseDown={props.onClose}>
+      <m.section {...reveal} className="library-metadata-delete-dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
         <header>
           <div><span>{zh ? '删除元数据' : 'Remove metadata'}</span><h2>{props.item.title}</h2></div>
           <button type="button" aria-label={zh ? '关闭' : 'Close'} onClick={props.onClose}><X size={17} /></button>
@@ -29,7 +31,7 @@ export function MetadataDeleteDialog(props: MetadataDeleteDialogProps): JSX.Elem
             <button className="is-danger" type="button" onClick={props.onDeleteAndDissolve}><Unlink size={16} /><span><strong>{zh ? '删除并解散合集' : 'Remove and dissolve'}</strong><small>{zh ? '把剧集或多版本拆回独立视频' : 'Split episodes or versions back into individual videos'}</small></span></button>
           ) : null}
         </div>
-      </section>
-    </div>
+      </m.section>
+    </m.div>
   )
 }

@@ -2,6 +2,8 @@ import { Check, Search, X } from 'lucide-react'
 import { useEffect, useState, type FormEvent } from 'react'
 import type { TmdbMatchCandidate } from '../manager/tmdbClient'
 import type { MediaItem } from '../manager/types'
+import { m } from 'motion/react'
+import { fade, reveal } from '../motion'
 import type { UiLanguage } from '../uiSettings'
 
 interface MetadataMatchDialogProps {
@@ -29,8 +31,8 @@ export function MetadataMatchDialog(props: MetadataMatchDialogProps): JSX.Elemen
   }
 
   return (
-    <div className="library-metadata-match-backdrop" role="presentation" onMouseDown={props.onClose}>
-      <section className="library-metadata-match-dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
+    <m.div {...fade} className="library-metadata-match-backdrop" role="presentation" onMouseDown={props.onClose}>
+      <m.section {...reveal} className="library-metadata-match-dialog" role="dialog" aria-modal="true" onMouseDown={(event) => event.stopPropagation()}>
         <header>
           <div>
             <span>TMDB</span>
@@ -70,7 +72,7 @@ export function MetadataMatchDialog(props: MetadataMatchDialogProps): JSX.Elemen
             <div className="library-metadata-candidates-empty">{zh ? '输入名称后搜索 TMDB 候选结果' : 'Enter a title to search TMDB candidates'}</div>
           ) : null}
         </div>
-      </section>
-    </div>
+      </m.section>
+    </m.div>
   )
 }

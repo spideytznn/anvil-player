@@ -116,6 +116,9 @@ bool Application::Initialize(HINSTANCE instance, int commandShow, const AppArgum
         OpenInPlayer(path, startRatio, audioTrackIndex, subtitleTrackIndex);
     });
     library_->SetFocusPlayerRequest([this] { FocusPlayer(); });
+    library_->SetPlaybackQueueRelay([this](const std::wstring& json) {
+        if (player_ && !player_->IsClosing()) player_->DeliverPlaybackQueue(json);
+    });
     library_->SetUiLanguageChangedRequest([this] {
         if (player_) player_->RefreshUiLanguage();
     });
@@ -173,8 +176,8 @@ void Application::EnsurePlayerWindow() {
     // The player window always shows the player route, so keep the WebView UI.
     player_->SetWebUiEnabled(true);
     player_->SetQuitHandler([this] { OnPlayerClosed(); });
-    player_->SetLocalPlaybackProgressRelay([this](const std::wstring& progressJson) {
-        if (library_) library_->DeliverLocalPlaybackProgress(progressJson);
+    player_->SetPlayerMessageRelay([this](const std::wstring& json) {
+        if (library_) library_->DeliverPlayerMessage(json);
     });
     player_->SetEmbyPlaybackReportRequestHandler([this] {
         OnPlayerEmbyPlaybackReportRequested();

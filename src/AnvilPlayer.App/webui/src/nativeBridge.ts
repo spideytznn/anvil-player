@@ -1,3 +1,15 @@
+export interface PlaybackQueue {
+  id: string
+  title: string
+  current: number
+  episodes: Array<{ index: string; title: string; duration: string }>
+}
+
+type QueueMessage =
+  | { type: 'command'; command: 'requestPlaybackQueue'; path: string; requestId: string }
+  | { type: 'command'; command: 'playbackQueue'; queue: PlaybackQueue; requestId: string; failed?: boolean }
+  | { type: 'command'; command: 'playQueueItem'; queueId: string; index: number; requestId: string }
+
 export interface PlayerState {
   uiLanguage: 'en' | 'zh'
   playbackState: 'Empty' | 'Stopped' | 'Playing' | 'Paused' | 'Opening' | string
@@ -17,6 +29,7 @@ export interface PlayerState {
   backendLabel: string
   sidebarCollapsed: boolean
   fullscreen: boolean
+  switchingFullscreen: boolean
   customTitleBar: boolean
   hardwareDecodeEnabled: boolean
   frameInterpolationEnabled: boolean
@@ -206,6 +219,7 @@ export interface AssrtSubtitleCandidate {
 
 export type NativeMessage =
   | { type?: 'state'; state?: PlayerState }
+  | { type: 'playbackProgress'; progress: Pick<PlayerState, 'positionMs' | 'durationMs' | 'bufferedEndMs' | 'buffering' | 'networkKbps'> }
   | LocalFolderPickResult
   | LocalFolderPickCancelled
   | LocalFolderPickFailed
@@ -222,6 +236,7 @@ export type NativeMessage =
   | { type: 'globalAudioPassthroughSettings'; enabled: boolean }
   | { type: 'deliverEmbyPlaybackReport'; report: unknown }
   | { type: 'playerClosing' }
+  | QueueMessage
   | { type: 'command'; command: 'localPlaybackProgress'; path: string; providerItemId?: string; positionMs: number; durationMs: number; playbackState: string }
   | { type: 'bilibiliTrailerSearchCompleted'; requestId: string; response: unknown }
   | { type: 'bilibiliTrailerSearchFailed'; requestId: string; message: string }
@@ -259,6 +274,7 @@ export type NativeCommand =
   | { type: 'command'; command: 'probeMediaDetails'; requestId: string; path: string; username?: string; password?: string }
   | { type: 'command'; command: 'setWebUiRoute'; route: 'player' | 'library' }
   | { type: 'command'; command: 'requestPlayback'; path: string; startPositionRatio?: number; audioTrackIndex?: number; subtitleTrackIndex?: number }
+  | QueueMessage
   | { type: 'command'; command: 'localPlaybackProgress'; path: string; providerItemId?: string; positionMs: number; durationMs: number; playbackState: string }
   | { type: 'command'; command: 'openExternalUrl'; url: string }
   | { type: 'command'; command: 'focusPlayer' }
@@ -392,8 +408,9 @@ export const EMPTY_STATE: PlayerState = {
   volume: 1,
   runtimeLabel: 'Native FFmpeg',
   backendLabel: 'Native FFmpeg / D3D11',
-  sidebarCollapsed: false,
+  sidebarCollapsed: true,
   fullscreen: false,
+  switchingFullscreen: false,
   customTitleBar: false,
   hardwareDecodeEnabled: true,
   frameInterpolationEnabled: false,
@@ -488,15 +505,47 @@ export function subscribeNativeMessages(onMessage: (message: NativeMessage) => v
   return () => window.chrome?.webview?.removeEventListener('message', handler)
 }
 
-export function subscribeNativeState(onState: (state: PlayerState) => void): () => void {
+function subscribeNativeState(onState: (state: PlayerState, progressOnly: boolean) => void): () => void {
+  let current: PlayerState | undefined
   const handler = (event: MessageEvent): void => {
     const payload = event.data as NativeMessage
     if (payload?.type === 'state' && payload.state) {
-      onState({ ...EMPTY_STATE, ...payload.state })
+      current = { ...EMPTY_STATE, ...payload.state }
+      onState(current, false)
+    } else if (payload?.type === 'playbackProgress' && current) {
+      const { positionMs, durationMs, bufferedEndMs, buffering, networkKbps } = payload.progress
+      if (current.positionMs === positionMs && current.durationMs === durationMs &&
+          current.bufferedEndMs === bufferedEndMs && current.buffering === buffering && current.networkKbps === networkKbps) return
+      current = { ...current, positionMs, durationMs, bufferedEndMs, buffering, networkKbps }
+      onState(current, true)
     }
   }
 
   window.chrome?.webview?.addEventListener('message', handler)
   window.chrome?.webview?.postMessage({ type: 'requestState' })
   return () => window.chrome?.webview?.removeEventListener('message', handler)
+}
+
+// One WebView subscription, with a stable snapshot for panels that don't
+// display the playhead. Never defer a buffering change until the next full state.
+export function createPlayerStore() {
+  let current = EMPTY_STATE
+  let panels = EMPTY_STATE
+  const listeners = new Set<() => void>()
+  return {
+    current: () => current,
+    panels: () => panels,
+    subscribe(listener: () => void) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    connect: () => subscribeNativeState((state, progressOnly) => {
+      current = state
+      if (!progressOnly || panels.durationMs !== state.durationMs || panels.buffering !== state.buffering ||
+          (state.buffering && panels.networkKbps !== state.networkKbps)) {
+        panels = state
+      }
+      listeners.forEach((listener) => listener())
+    })
+  }
 }

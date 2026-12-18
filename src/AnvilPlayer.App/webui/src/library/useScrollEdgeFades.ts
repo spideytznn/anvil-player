@@ -84,12 +84,15 @@ export function useScrollEdgeFades<T extends HTMLElement>(rootRef: RefObject<T |
     scanNode(root)
     mutationObserver.observe(root, {
       attributes: true,
-      attributeFilter: ['class', 'style', 'hidden', 'aria-hidden'],
+      // Motion writes transforms and opacity on each frame. They don't change
+      // the scroll container size, so measure only structural changes here.
+      attributeFilter: ['class', 'hidden', 'aria-hidden'],
       childList: true,
       subtree: true
     })
     root.addEventListener('scroll', handleScroll, true)
     root.addEventListener('load', scheduleUpdate, true)
+    root.addEventListener('transitionend', scheduleUpdate, true)
     window.addEventListener('resize', scheduleUpdate)
 
     return () => {
@@ -98,6 +101,7 @@ export function useScrollEdgeFades<T extends HTMLElement>(rootRef: RefObject<T |
       resizeObserver.disconnect()
       root.removeEventListener('scroll', handleScroll, true)
       root.removeEventListener('load', scheduleUpdate, true)
+      root.removeEventListener('transitionend', scheduleUpdate, true)
       window.removeEventListener('resize', scheduleUpdate)
       scrollElements.forEach((element) => {
         element.removeAttribute(scrollFadeTopAttribute)

@@ -1,4 +1,6 @@
 import { Copy, FileWarning, RefreshCw, Trash2, X } from 'lucide-react'
+import { AnimatePresence, m } from 'motion/react'
+import { fade, reveal } from '../motion'
 import { useMemo, useState, type CSSProperties } from 'react'
 import type { LibrarySource, MediaItem } from '../manager/types'
 import type { UiLanguage } from '../uiSettings'
@@ -20,10 +22,10 @@ export function MediaManagementDialog(props: MediaManagementDialogProps): JSX.El
   const missingItems = props.items.filter((item) => item.availability === 'missing')
   const duplicateItems = props.items.filter((item) => (item.versions?.length ?? 0) > 0)
   const rows = tab === 'missing' ? missingItems : duplicateItems
-  const panelHeight = rows.length ? Math.min(336, 112 + rows.length * 56) : 156
+  const panelHeight = rows.length ? Math.min(360, 124 + rows.length * 61) : 180
 
   return (
-      <section
+      <m.section {...fade}
         className={`library-management-dialog ${rows.length ? 'has-items' : 'is-empty'}`}
         role="dialog"
         aria-modal="false"
@@ -37,7 +39,8 @@ export function MediaManagementDialog(props: MediaManagementDialogProps): JSX.El
           <button className={tab === 'missing' ? 'is-active' : ''} type="button" onClick={() => setTab('missing')}><FileWarning size={15} />{zh ? '缺失文件' : 'Missing'}<b>{missingItems.length}</b></button>
           <button className={tab === 'duplicates' ? 'is-active' : ''} type="button" onClick={() => setTab('duplicates')}><Copy size={15} />{zh ? '重复与多版本' : 'Duplicates & versions'}<b>{duplicateItems.length}</b></button>
         </nav>
-        <div className="library-management-list" data-scroll-fade>
+        <AnimatePresence mode="wait" initial={false}>
+        <m.div {...reveal} key={tab} className="library-management-list" data-scroll-fade>
           {rows.map((item) => {
             const source = sourceMap.get(item.sourceId)
             return (
@@ -58,7 +61,8 @@ export function MediaManagementDialog(props: MediaManagementDialogProps): JSX.El
             )
           })}
           {!rows.length ? <div className="library-management-empty">{tab === 'missing' ? (zh ? '没有缺失文件' : 'No missing files') : (zh ? '没有重复或多版本条目' : 'No duplicate or multi-version items')}</div> : null}
-        </div>
-      </section>
+        </m.div>
+        </AnimatePresence>
+      </m.section>
   )
 }

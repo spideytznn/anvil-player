@@ -363,7 +363,53 @@ void MainWindow::UpdateLayout() {
                                     transportBar_.top + (compact ? Scale(36) : Scale(40)))
                         : RECT{};
 
-        if (showTransport) {
+        if (showTransport && UsesGpuFullscreenUiOverlay()) {
+            // Keep the seek and button hit rectangles in the same coordinates
+            // as the unscaled, bottom-aligned D3D transport bitmap.
+            const int width = RectWidth(client);
+            const int bottom = client.bottom;
+            const int inset = std::clamp(width / 30, Scale(18), Scale(72));
+            const int centerY = bottom - Scale(compact ? 38 : 48);
+            const int seekY = bottom - Scale(compact ? 79 : 98);
+            const int primary = Scale(compact ? 42 : 52);
+            const int unit = Scale(compact ? 32 : 38);
+            const int controlGap = Scale(compact ? 8 : 14);
+            const int centerX = width / 2;
+            transportBar_ = MakeRect(0, std::max(0, bottom - Scale(compact ? 170 : 228)), width, bottom);
+            progress_ = MakeRect(inset, seekY - Scale(2), width - inset, seekY + Scale(2));
+            const auto addIcon = [&](Command command, IconKind icon, int x, int size, const wchar_t* label) {
+                const bool main = command == Command::PlayPause;
+                const int top = centerY - size / 2;
+                buttons_.push_back(UiButton{command, MakeRect(x, top, x + size, top + size),
+                                            L"", label, icon,
+                                            main ? ButtonKind::TransportPrimary : ButtonKind::TransportIcon,
+                                            main, false});
+            };
+            const int playX = centerX - primary / 2;
+            transportControlsLeft_ = playX - controlGap - unit;
+            transportControlsRight_ = playX + primary + controlGap + unit;
+            addIcon(Command::Back, IconKind::Back10, transportControlsLeft_, unit, L"Back 10 seconds");
+            addIcon(Command::PlayPause, playing ? IconKind::Pause : IconKind::Play,
+                    playX, primary, playing ? L"Pause" : L"Play");
+            addIcon(Command::Forward, IconKind::Forward10, playX + primary + controlGap, unit, L"Forward 10 seconds");
+            const int sliderWidth = std::min({Scale(160), width / 7, transportControlsLeft_ - inset - controlGap});
+            if (sliderWidth >= Scale(72)) {
+                volumeSlider_ = MakeRect(inset, centerY - unit / 2, inset + sliderWidth, centerY + unit / 2);
+            }
+            int right = width - inset - unit;
+            addIcon(Command::Fullscreen, IconKind::Windowed, right, unit, L"Exit fullscreen");
+            right -= unit + controlGap;
+            addIcon(Command::SubtitleMenu, IconKind::Subtitles, right, unit, L"Subtitles");
+            if (showHdrButton && right - hdrButtonWidth - controlGap > transportControlsRight_ + controlGap) {
+                right -= hdrButtonWidth + controlGap;
+                addDolbyVisionHdrButton(right, centerY - rightButtonSize / 2);
+            }
+            if (right - unit - controlGap > transportControlsRight_ + controlGap) {
+                right -= unit + controlGap;
+                addIcon(Command::Stop, IconKind::Stop, right, unit, L"Stop");
+            }
+            transportRightControlsLeft_ = right;
+        } else if (showTransport) {
             const int controlCenterY = transportBar_.bottom - (compact ? Scale(28) : Scale(32));
             const int controlLeft = static_cast<int>(transportBar_.left) + (compact ? Scale(18) : Scale(24));
             int x = controlLeft;
@@ -802,8 +848,9 @@ void MainWindow::UpdateLayout() {
     UpdateSubtitleMenuOverlay();
 }
 
-void MainWindow::UpdateVideoHost() {
+void MainWindow::UpdateVideoHost(const NativeVideoQueueStats* tickStats) {
     if ((!videoHostReady_ && !systemDolbyVisionPlayer_.IsActive()) || !videoHost_) {
+        if (tickStats) UpdateBufferingOverlay(tickStats);
         return;
     }
     if (webUiActive_ && !webUiPlayerRouteActive_) {
@@ -814,7 +861,7 @@ void MainWindow::UpdateVideoHost() {
         if (!RectEquals(lastVideoHostBounds_, empty)) {
             lastVideoHostBounds_ = empty;
         }
-        videoHostHasGpuOverlayRegion_ = false;
+        videoHostRegion_.reset();
         QueueGpuFullscreenUiOverlay();
         UpdateBufferingOverlay();
         return;
@@ -832,7 +879,7 @@ void MainWindow::UpdateVideoHost() {
     const bool nativeBuffering = nativeActive &&
                                  snapshot.media.has_value() &&
                                  snapshot.media->hasVideo &&
-                                 nativeVideoDecoder_->Stats().buffering;
+                                 (tickStats ? tickStats->buffering : nativeVideoDecoder_->Stats().buffering);
     const bool nativePausedFrame = backend_ == PlaybackBackend::NativeFfmpegD3D12 &&
                                    snapshot.state == PlaybackState::Paused &&
                                    snapshot.media.has_value() &&
@@ -863,29 +910,8 @@ void MainWindow::UpdateVideoHost() {
         }
         if (webUiActive_) {
             const bool gpuFullscreenUiOverlay = UsesGpuFullscreenUiOverlay();
-            HRGN region = fullscreen_
-                              ? CreateRectRgn(0, 0, w + 1, h + 1)
-                              : CreateRoundRectRgn(0, 0, w + 1, h + 1, Scale(8), Scale(8));
-            const auto subtractCutout = [&](RECT cutout, const int radius) {
-                OffsetRect(&cutout, -bounds.left, -bounds.top);
-                const RECT localBounds = MakeRect(0, 0, w, h);
-                RECT clippedCutout{};
-                if (IntersectRect(&clippedCutout, &cutout, &localBounds)) {
-                    HRGN cutoutRegion = radius > 0
-                                             ? CreateRoundRectRgn(clippedCutout.left,
-                                                                  clippedCutout.top,
-                                                                  clippedCutout.right + 1,
-                                                                  clippedCutout.bottom + 1,
-                                                                  radius,
-                                                                  radius)
-                                             : CreateRectRgn(clippedCutout.left,
-                                                             clippedCutout.top,
-                                                             clippedCutout.right + 1,
-                                                             clippedCutout.bottom + 1);
-                    CombineRgn(region, region, cutoutRegion, RGN_DIFF);
-                    DeleteObject(cutoutRegion);
-                }
-            };
+            RECT subtitleHole{};
+            RECT transportHole{};
             if (!gpuFullscreenUiOverlay &&
                 (subtitleMenuTarget_ > 0.0 || subtitleMenuAmount_ > 0.01) &&
                 RectWidth(subtitleMenu_) > 0 &&
@@ -909,7 +935,7 @@ void MainWindow::UpdateVideoHost() {
                     cutout = LerpRect(subtitleAnchor, subtitleMenu_, subtitleMenuAmount_);
                 }
                 InflateRect(&cutout, 1, 1);
-                subtractCutout(cutout, Scale(8));
+                subtitleHole = cutout;
             }
             if (!gpuFullscreenUiOverlay &&
                 fullscreen_ &&
@@ -921,33 +947,49 @@ void MainWindow::UpdateVideoHost() {
                         std::round(hiddenOffset * (1.0 - std::clamp(fullscreenTransportAmount_, 0.0, 1.0))));
                     OffsetRect(&transportCutout, 0, currentOffset);
                     InflateRect(&transportCutout, 1, 1);
-                    subtractCutout(transportCutout, Scale(8));
+                    transportHole = transportCutout;
                 }
             }
-            if (fullscreen_ && refreshRateSyncUnavailable_) {
-                subtractCutout(bounds, 0);
-            }
-            // Startup briefly uses WebView cutouts before the D3D renderer is
-            // ready. Bounds do not necessarily change when the GPU overlay
-            // takes ownership, so explicitly detect that one-time region-mode
-            // transition. Repeating SetWindowRgn on playback ticks stalls DWM
-            // composition and the HDR swap chain.
-            const bool applyRegion = !gpuFullscreenUiOverlay ||
-                                     boundsChanged ||
-                                     !wasVisible ||
-                                     !videoHostHasGpuOverlayRegion_;
-            if (applyRegion) {
-                if (!SetWindowRgn(videoHost_, region, TRUE)) {
+            // Region changes invalidate DWM composition. Compare the actual
+            // cutouts, including the final frame of each closing animation.
+            const int radiusPx = Scale(8);
+            const bool hideVideo = fullscreen_ && refreshRateSyncUnavailable_;
+            const VideoHostRegion next{bounds, subtitleHole, transportHole, radiusPx, fullscreen_, hideVideo};
+            if (!wasVisible || !videoHostRegion_ || !videoHostRegion_->Matches(next)) {
+                HRGN region = fullscreen_
+                                  ? CreateRectRgn(0, 0, w + 1, h + 1)
+                                  : CreateRoundRectRgn(0, 0, w + 1, h + 1, radiusPx, radiusPx);
+                const auto subtractCutout = [&](RECT cutout, const int radius) {
+                    OffsetRect(&cutout, -bounds.left, -bounds.top);
+                    const RECT localBounds = MakeRect(0, 0, w, h);
+                    RECT clippedCutout{};
+                    if (IntersectRect(&clippedCutout, &cutout, &localBounds)) {
+                        HRGN cutoutRegion = radius > 0
+                                                 ? CreateRoundRectRgn(clippedCutout.left,
+                                                                      clippedCutout.top,
+                                                                      clippedCutout.right + 1,
+                                                                      clippedCutout.bottom + 1,
+                                                                      radius,
+                                                                      radius)
+                                                 : CreateRectRgn(clippedCutout.left,
+                                                                 clippedCutout.top,
+                                                                 clippedCutout.right + 1,
+                                                                 clippedCutout.bottom + 1);
+                        CombineRgn(region, region, cutoutRegion, RGN_DIFF);
+                        DeleteObject(cutoutRegion);
+                    }
+                };
+                if (RectWidth(subtitleHole) > 0) subtractCutout(subtitleHole, radiusPx);
+                if (RectWidth(transportHole) > 0) subtractCutout(transportHole, radiusPx);
+                if (hideVideo) subtractCutout(bounds, 0);
+                if (region && SetWindowRgn(videoHost_, region, TRUE)) {
+                    videoHostRegion_ = next;
+                } else if (region) {
                     DeleteObject(region);
-                } else {
-                    videoHostHasGpuOverlayRegion_ = gpuFullscreenUiOverlay;
                 }
-            } else {
-                DeleteObject(region);
             }
-        } else {
-            SetWindowRgn(videoHost_, nullptr, TRUE);
-            videoHostHasGpuOverlayRegion_ = false;
+        } else if (videoHostRegion_) {
+            if (SetWindowRgn(videoHost_, nullptr, TRUE)) videoHostRegion_.reset();
         }
         if (!wasVisible) {
             ShowWindow(videoHost_, SW_SHOW);
@@ -965,10 +1007,11 @@ void MainWindow::UpdateVideoHost() {
         if (!RectEquals(lastVideoHostBounds_, empty)) {
             lastVideoHostBounds_ = empty;
         }
-        videoHostHasGpuOverlayRegion_ = false;
+        videoHostRegion_.reset();
     }
-    QueueGpuFullscreenUiOverlay();
-    UpdateBufferingOverlay();
+    // RenderPlaybackTick invalidates the transport once after a timer tick.
+    if (!tickStats) QueueGpuFullscreenUiOverlay();
+    UpdateBufferingOverlay(tickStats);
 }
 
 void MainWindow::EnsureFullscreenOverlay() {
@@ -1680,7 +1723,7 @@ void MainWindow::UpdateSubtitleMenuLayout() {
     }
 
     if (webUiActive_ && webUiSubtitleGeometryValid_) {
-        if (fullscreen_) {
+        if (UsesGpuFullscreenUiOverlay()) {
             RECT client{};
             GetClientRect(hwnd_, &client);
             const int width = RectWidth(webUiSubtitlePopover_);

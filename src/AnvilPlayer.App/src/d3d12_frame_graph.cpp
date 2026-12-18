@@ -72,6 +72,11 @@ SubmitResult D3D12FrameGraph::Submit(
     }
     for (const GpuFencePoint& dependency : dependencies) {
         if (!dependency.IsValid()) continue;
+        // Queue order already covers our own earlier submissions. A completed
+        // producer also needs no driver-side Wait packet.
+        if (dependency.fence.Get() == timeline.fence.Get() && dependency.value < timeline.nextValue) continue;
+        const uint64_t completed = dependency.fence->GetCompletedValue();
+        if (completed != std::numeric_limits<uint64_t>::max() && completed >= dependency.value) continue;
         const HRESULT waitResult = timeline.queue->Wait(dependency.fence.Get(), dependency.value);
         if (FAILED(waitResult)) {
             result.reason = L"queue_dependency_wait_failed";

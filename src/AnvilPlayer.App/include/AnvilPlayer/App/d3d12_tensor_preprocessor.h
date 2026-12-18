@@ -154,10 +154,10 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> secondRgbUpload;
         UINT64 firstRgbUploadCapacity = 0;
         UINT64 secondRgbUploadCapacity = 0;
-        std::shared_ptr<AVFrame> firstFrameRef;
-        std::shared_ptr<AVFrame> secondFrameRef;
-        std::shared_ptr<AVFrame> firstEnhancementFrameRef;
-        std::shared_ptr<AVFrame> secondEnhancementFrameRef;
+        std::shared_ptr<DecodedSurface> firstFrameRef;
+        std::shared_ptr<DecodedSurface> secondFrameRef;
+        std::shared_ptr<DecodedSurface> firstEnhancementFrameRef;
+        std::shared_ptr<DecodedSurface> secondEnhancementFrameRef;
     };
 
     bool CreatePipeline();

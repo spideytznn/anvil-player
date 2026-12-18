@@ -1,5 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
+import { m } from 'motion/react'
+import { reflow } from '../motion'
 import { hasImageBackground, imageBackgroundUrl } from './merge'
 import type { LibraryHomeCard, LibraryHomeSection, LibrarySource, MediaItem } from '../manager/types'
 import type { UiLanguage } from '../uiSettings'
@@ -33,6 +35,7 @@ export function MediaArtwork(props: {
 }): JSX.Element {
   const imageUrl = imageBackgroundUrl(props.background)
   const [imageFailed, setImageFailed] = useState(false)
+  const [loadedImage, setLoadedImage] = useState('')
   const showImage = Boolean(imageUrl && !imageFailed)
 
   useEffect(() => {
@@ -44,7 +47,9 @@ export function MediaArtwork(props: {
       <div className="library-default-film" style={{ backgroundImage: 'url("./default-media-poster.png")' }} aria-hidden="true" />
       {showImage ? (
         <img
-          className="library-art-image"
+          key={imageUrl}
+          className={`library-art-image ${loadedImage === imageUrl ? 'is-ready' : ''}`}
+          onLoad={() => setLoadedImage(imageUrl ?? '')}
           src={imageUrl}
           alt=""
           loading="lazy"
@@ -80,10 +85,9 @@ export function HorizontalScroller(props: {
     const scroller = scrollerRef.current
     if (!scroller) return
     const maxScrollLeft = scroller.scrollWidth - scroller.clientWidth
-    setScrollState({
-      canLeft: scroller.scrollLeft > 2,
-      canRight: scroller.scrollLeft < maxScrollLeft - 2
-    })
+    const canLeft = scroller.scrollLeft > 2
+    const canRight = scroller.scrollLeft < maxScrollLeft - 2
+    setScrollState((prev) => prev.canLeft === canLeft && prev.canRight === canRight ? prev : { canLeft, canRight })
   }
 
   function scrollPage(direction: -1 | 1): void {
@@ -98,21 +102,27 @@ export function HorizontalScroller(props: {
     if (!scroller) return undefined
     let frame = 0
     const scheduleUpdate = (): void => {
-      window.cancelAnimationFrame(frame)
-      frame = window.requestAnimationFrame(updateScrollState)
+      if (frame) return
+      frame = window.requestAnimationFrame(() => {
+        frame = 0
+        updateScrollState()
+      })
     }
     scheduleUpdate()
     scroller.addEventListener('scroll', scheduleUpdate, { passive: true })
-    window.addEventListener('resize', scheduleUpdate)
     const observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(scheduleUpdate)
     observer?.observe(scroller)
+    const children = new MutationObserver(scheduleUpdate)
+    children.observe(scroller, { childList: true })
+    scroller.addEventListener('load', scheduleUpdate, true)
     return () => {
       window.cancelAnimationFrame(frame)
       scroller.removeEventListener('scroll', scheduleUpdate)
-      window.removeEventListener('resize', scheduleUpdate)
+      scroller.removeEventListener('load', scheduleUpdate, true)
+      children.disconnect()
       observer?.disconnect()
     }
-  }, [props.children])
+  }, [])
 
   const shellClassName = [
     'horizontal-scroll-shell',
@@ -126,7 +136,7 @@ export function HorizontalScroller(props: {
 
   return (
     <div className={shellClassName} data-scrollable={scrollState.canLeft || scrollState.canRight} data-can-left={scrollState.canLeft} data-can-right={scrollState.canRight} onPointerEnter={updateScrollState}>
-      <div className={props.className} ref={scrollerRef}>{props.children}</div>
+      <m.div layoutScroll className={props.className} ref={scrollerRef}>{props.children}</m.div>
       <div className="horizontal-scroll-edge is-left">
         <button className="horizontal-scroll-button" type="button" aria-label="Previous page" disabled={!scrollState.canLeft} onClick={() => scrollPage(-1)}>
           <ChevronLeft size={18} />
@@ -141,7 +151,7 @@ export function HorizontalScroller(props: {
   )
 }
 
-export function ContinueCard(props: {
+export const ContinueCard = memo(function ContinueCard(props: {
   item: MediaItem
   selected: boolean
   onSelect: (id: string) => void
@@ -156,9 +166,9 @@ export function ContinueCard(props: {
       <small>{Math.round(props.item.progress * 100)}%</small>
     </button>
   )
-}
+})
 
-export function MediaPoster(props: {
+export const MediaPoster = memo(function MediaPoster(props: {
   item: MediaItem
   source: LibrarySource
   selected: boolean
@@ -175,10 +185,10 @@ export function MediaPoster(props: {
       </MediaArtwork>
       {props.item.progress > 0 && props.item.progress < 1 ? <span className="library-progress-track"><span style={{ width: `${Math.round(props.item.progress * 100)}%` }} /></span> : null}
       <span className="library-poster-title">{props.item.title}</span>
-      <span className="library-poster-meta">{props.item.year} · {props.item.quality} · {props.source.name}</span>
+      <span className="library-poster-meta">{[props.item.year, props.item.quality, props.source.name].filter(Boolean).join(' · ')}</span>
     </button>
   )
-}
+})
 
 function HomeCard(props: {
   card: LibraryHomeCard
@@ -205,7 +215,7 @@ function HomeCard(props: {
   )
 }
 
-export function LibraryHome(props: {
+export const LibraryHome = memo(function LibraryHome(props: {
   sections: LibraryHomeSection[]
   selectedId: string
   selectedViewId: string
@@ -213,14 +223,36 @@ export function LibraryHome(props: {
   onSelectItem: (id: string) => void
   onSelectView: (id: string) => void
 }): JSX.Element {
-  return <>{props.sections.map((section) => (
-    <section className="library-home-section" key={section.id}>
-      <div className="library-section-heading"><span>{section.title}</span><small>{section.cards.length}</small></div>
-      <HorizontalScroller className={`library-home-grid is-${section.layout}`}>
-        {section.cards.map((card) => (
-          <HomeCard key={card.id} card={card} layout={section.layout} language={props.language} selected={card.itemId === props.selectedId || homeCardViewId(card) === props.selectedViewId} onSelectItem={props.onSelectItem} onSelectView={props.onSelectView} />
-        ))}
+  // A film can occur in multiple home rows. Only its first poster should
+  // travel to the matching card in the filtered grid.
+  const shared = new Set<string>()
+  return <>{props.sections.map(({ id: sectionId, libraryViewId, title, cards, layout }) => (
+    <section className="library-home-section" key={sectionId}>
+      <div className="library-section-heading">
+        {libraryViewId ? (
+          <button type="button" className="library-section-link"
+            onClick={() => props.onSelectView(libraryViewId)}>
+            {title}
+            <ChevronRight size={18} aria-hidden="true" />
+          </button>
+        ) : <span>{title}</span>}
+        <small>{cards.length}</small>
+      </div>
+      <HorizontalScroller className={`library-home-grid is-${layout}`}>
+        {cards.map((card) => {
+          const selected = card.kind === 'view'
+            ? Boolean(props.selectedViewId) && homeCardViewId(card) === props.selectedViewId
+            : Boolean(props.selectedId) && card.itemId === props.selectedId
+          const id = `poster:${card.sourceId}:${card.itemId}`
+          const link = layout === 'poster' && card.itemId && !shared.has(id)
+          if (link) shared.add(id)
+          return (
+            <m.div key={card.id} className="library-poster-slot" layoutId={link ? id : undefined} transition={{ layout: reflow }}>
+              <HomeCard card={card} layout={layout} language={props.language} selected={selected} onSelectItem={props.onSelectItem} onSelectView={props.onSelectView} />
+            </m.div>
+          )
+        })}
       </HorizontalScroller>
     </section>
   ))}</>
-}
+})

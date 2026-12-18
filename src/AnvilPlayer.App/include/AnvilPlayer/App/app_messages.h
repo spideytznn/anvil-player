@@ -22,6 +22,7 @@ constexpr UINT_PTR kFullscreenChromeHideTimer = 1003;
 constexpr UINT_PTR kVideoPressTimer = 1004;
 constexpr UINT_PTR kScrollbarAutoHideTimer = 1005;
 constexpr UINT_PTR kAsyncCompletionPollTimer = 1006;
+constexpr UINT_PTR kDisplayFormatTimer = 1007;
 constexpr UINT kIdlePlaybackTimerMs = 250;
 constexpr UINT kPlayingPlaybackTimerMs = 100;
 constexpr UINT kUiAnimationTimerMs = 16;

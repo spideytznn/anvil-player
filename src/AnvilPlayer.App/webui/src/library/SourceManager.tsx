@@ -65,27 +65,29 @@ function EmbyIcon(): JSX.Element {
 }
 
 export function SourceManager(props: {
+  language: 'zh' | 'en'
   onSelectEmby: () => void
   onSelectLocalFolder: () => void
   onSelectSmb: () => void
   onSelectWebDav: () => void
 }): JSX.Element {
+  const zh = props.language === 'zh'
   const choices = [
-    { key: 'local', icon: <HardDrive size={22} />, title: '本地文件夹', caption: '扫描本机目录，后续可自行刮削', select: props.onSelectLocalFolder },
-    { key: 'smb', icon: <Server size={22} />, title: 'SMB', caption: '扫描 Windows 共享或映射盘路径', select: props.onSelectSmb },
-    { key: 'webdav', icon: <Database size={22} />, title: 'WebDAV', caption: '连接常见 WebDAV 文件服务', select: props.onSelectWebDav }
+    { key: 'local', icon: <HardDrive />, title: zh ? '本地文件夹' : 'Local folder', caption: zh ? '从本机硬盘或移动设备导入影片' : 'Import from a local or external drive', select: props.onSelectLocalFolder },
+    { key: 'smb', icon: <Server />, title: 'SMB', caption: zh ? '浏览局域网共享文件夹或 NAS' : 'Browse shared folders or a NAS', select: props.onSelectSmb },
+    { key: 'webdav', icon: <Database />, title: 'WebDAV', caption: zh ? '连接远程文件服务' : 'Connect to a remote file server', select: props.onSelectWebDav },
+    { key: 'emby', icon: <EmbyIcon />, title: 'Emby', caption: zh ? '访问服务器上的媒体库和观看记录' : 'Open your server library and watch history', select: props.onSelectEmby }
   ]
   return (
-    <section className="library-source-setup">
-      <div className="library-source-setup-heading"><span>媒体源</span><h2>添加媒体源</h2></div>
-      <div className="library-source-type-sections">
-        <section className="library-source-type-section"><span>文件系统</span><div className="library-source-type-grid">
-          {choices.map((choice) => <button key={choice.key} className="library-source-type-button" type="button" onClick={choice.select}>{choice.icon}<strong>{choice.title}</strong><span>{choice.caption}</span></button>)}
-        </div></section>
-        <section className="library-source-type-section"><span>媒体库服务</span><div className="library-source-type-grid">
-          <button className="library-source-type-button" type="button" onClick={props.onSelectEmby}><EmbyIcon /><strong>Emby</strong><span>服务器媒体库</span></button>
-        </div></section>
-      </div>
+    <section className="library-source-type-grid">
+      {choices.map((choice) => (
+        <button key={choice.key} className="library-source-type-button" type="button" onClick={choice.select}>
+          <span className="source-symbol">{choice.icon}</span>
+          <strong>{choice.title}</strong>
+          <small>{choice.caption}</small>
+          <ChevronRight size={18} />
+        </button>
+      ))}
     </section>
   )
 }

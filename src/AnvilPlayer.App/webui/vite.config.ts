@@ -7,6 +7,9 @@ export default defineConfig({
   build: {
     outDir: 'dist',
     emptyOutDir: true,
+    rollupOptions: {
+      output: { manualChunks: { motion: ['motion/react'] } }
+    },
     target: 'es2022'
   }
 })

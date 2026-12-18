@@ -50,6 +50,9 @@ public:
     // Relays a serialized Emby playback report (from the library WebView) to
     // the player window so it can report progress despite separate storage.
     void SetEmbyPlaybackReportRelay(std::function<void(const std::wstring&)> callback);
+    void SetPlaybackQueueRelay(std::function<void(const std::wstring&)> callback) {
+        playbackQueueRelay_ = std::move(callback);
+    }
     void SetQuitHandler(QuitHandler handler);
     // Fired from the library window's WM_TIMER (used for the Emby report retry).
     void SetTimerHandler(std::function<void()> callback);
@@ -58,7 +61,7 @@ public:
     bool Create(HINSTANCE instance);
     void Show(int commandShow) const;
     HWND Handle() const { return hwnd_; }
-    bool DeliverLocalPlaybackProgress(const std::wstring& progressJson) const;
+    bool DeliverPlayerMessage(const std::wstring& json) const;
 
 private:
     static LRESULT CALLBACK WindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
@@ -117,6 +120,7 @@ private:
     std::function<void(bool)> allowInsecureCertificatesRequest_;
     std::function<void()> focusPlayerRequest_;
     std::function<void(const std::wstring&)> embyPlaybackReportRelay_;
+    std::function<void(const std::wstring&)> playbackQueueRelay_;
     QuitHandler quitHandler_;
     std::function<void()> timerHandler_;
     std::function<void(const std::wstring&)> debugLogHandler_;

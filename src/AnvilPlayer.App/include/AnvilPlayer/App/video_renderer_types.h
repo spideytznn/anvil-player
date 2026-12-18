@@ -7,6 +7,17 @@
 
 namespace anvil::app {
 
+struct UiMenuPresentation {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+    float contentOpacity = 1.0f;
+    float contentOffsetY = 0.0f;
+    float footerHeight = 0.0f;
+    float cornerRadius = 0.0f;
+};
+
 struct VideoUiOverlayBitmap {
     int width = 0;
     int height = 0;

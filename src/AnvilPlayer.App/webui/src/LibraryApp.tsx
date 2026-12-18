@@ -40,7 +40,7 @@ import {
 } from 'lucide-react'
 import { applyAppearanceSettings } from './appearance'
 import { loadSavedEmbyConnections, removeSavedEmbyConnection, saveSavedEmbyConnection, type SavedEmbyConnection } from './manager/connectionStorage'
-import { createEmptyLibraryClient, sortContinueWatchingItems } from './manager/mediaLibraryClient'
+import { createEmptyLibraryClient, filterByLibraryView, sortContinueWatchingItems } from './manager/mediaLibraryClient'
 import {
   addItemToEmbyPlaylist,
   createEmbyPlaylist,
@@ -90,8 +90,12 @@ import {
   saveWebDavCredentials
 } from './manager/webdavClient'
 import { loadSmbCredentials, removeSmbCredentials, saveSmbCredentials } from './manager/smbCredentials'
-import type { LibraryHomeSection, LibrarySource, LibraryView, MediaFilterKey, MediaItem, NavKey, PersonCredit, SortKey, SortOrder, SourceKind } from './manager/types'
+import type { EpisodeItem, LibraryHomeSection, LibrarySource, LibraryView, MediaFilterKey, MediaItem, NavKey, PersonCredit, SortKey, SortOrder, SourceKind } from './manager/types'
 import { postNativeCommand, subscribeNativeMessages, type LocalFolderPickResult, type LocalFolderScanCompleted, type LocalFolderScanFailed } from './nativeBridge'
+import { createPlaybackQueue } from './library/playbackQueue'
+import { AnimatePresence, m } from 'motion/react'
+import { fade, fluid, reveal } from './motion'
+import { SlidingPages } from './SlidingPages'
 import {
   applyDocumentLanguage,
   getInitialLanguage,
@@ -158,11 +162,15 @@ import {
   SourceManager,
   type FileServiceDirectory
 } from './library/SourceManager'
-import { DetailPanel as DetailPanelLayout } from './library/DetailPanel'
+import { DetailDisclosure, DetailExpansion, DetailIdentity, DetailPanel as DetailPanelLayout, DetailProgress } from './library/DetailPanel'
 import { useLibraryRequestCancellation } from './library/useLibraryRequestCancellation'
 import { useScrollEdgeFades } from './library/useScrollEdgeFades'
 
 const LIBRARY_LISTING_PAGE_SIZE = 60
+const fallbackSource: LibrarySource = {
+  id: 'unknown', name: '未归档', kind: 'Local', status: 'draft', itemCount: 0, location: ''
+}
+const groupCollator = new Intl.Collator('zh-Hans-CN')
 const DISSOLVED_COLLECTION_PATHS_KEY = 'anvil-player.library.dissolved-paths.v1'
 const PLAYLISTS_KEY = 'anvil-player.library.playlists.v1'
 const WATCH_LATER_PLAYLIST_ID = 'watch-later'
@@ -384,49 +392,66 @@ function playbackLocationKey(value: string): string {
   }
 }
 
+// Progress pulses usually refer to the same film. Keep misses only for that
+// target, keyed by immutable rows so a scan or metadata edit invalidates them.
+function progressTarget(path: string, providerId?: string) {
+  return {
+    path: playbackLocationKey(path),
+    providerId: providerId?.trim().toLowerCase() ?? '',
+    misses: new WeakSet<MediaItem>()
+  }
+}
+
+function mapChanged<T>(rows: T[], update: (row: T) => T): T[] {
+  let next = rows
+  for (let i = 0; i < rows.length; ++i) {
+    const value = update(rows[i])
+    if (value === rows[i]) continue
+    if (next === rows) next = rows.slice()
+    next[i] = value
+  }
+  return next
+}
+
 function applyPlaybackProgress(
   item: MediaItem,
-  path: string,
-  providerItemId: string | undefined,
+  target: ReturnType<typeof progressTarget>,
   ratio: number,
   ended: boolean,
   playedAt: number
-): { item: MediaItem; changed: boolean } {
-  const normalizedProviderItemId = providerItemId?.trim().toLowerCase() ?? ''
-  const matchesProviderItem = Boolean(normalizedProviderItemId && [item.id, item.providerItemId]
-    .some((value) => value?.trim().toLowerCase() === normalizedProviderItemId))
-  const matchesPath = [item.path, item.playbackPath]
-    .some((value) => value && playbackLocationKey(value) === playbackLocationKey(path))
-  const matches = matchesProviderItem || matchesPath
-  let nestedChanged = false
-  const updateNested = (nested: MediaItem | undefined): MediaItem | undefined => {
-    if (!nested) return nested
-    const updated = applyPlaybackProgress(nested, path, providerItemId, ratio, ended, playedAt)
-    nestedChanged ||= updated.changed
-    return updated.item
+): MediaItem {
+  if (target.misses.has(item)) return item
+  const matches = (target.providerId && (item.id.trim().toLowerCase() === target.providerId ||
+      item.providerItemId?.trim().toLowerCase() === target.providerId)) ||
+    (item.path && playbackLocationKey(item.path) === target.path) ||
+    (item.playbackPath && playbackLocationKey(item.playbackPath) === target.path)
+  const updateNested = (row: MediaItem) => applyPlaybackProgress(row, target, ratio, ended, playedAt)
+  const updateEpisode = (episode: EpisodeItem) => {
+    const updated = episode.item && updateNested(episode.item)
+    return updated === episode.item ? episode : { ...episode, item: updated }
   }
-  const seasons = item.seasons?.map((season) => ({
-    ...season,
-    episodes: season.episodes.map((episode) => ({ ...episode, item: updateNested(episode.item) }))
-  }))
-  const episodes = item.episodes?.map((episode) => ({ ...episode, item: updateNested(episode.item) }))
-  const versions = item.versions?.map((version) => updateNested(version) ?? version)
-  if (!matches && !nestedChanged) return { item, changed: false }
+  const seasons = item.seasons && mapChanged(item.seasons, (season) => {
+    const episodes = mapChanged(season.episodes, updateEpisode)
+    return episodes === season.episodes ? season : { ...season, episodes }
+  })
+  const episodes = item.episodes && mapChanged(item.episodes, updateEpisode)
+  const versions = item.versions && mapChanged(item.versions, updateNested)
+  if (!matches && seasons === item.seasons && episodes === item.episodes && versions === item.versions) {
+    target.misses.add(item)
+    return item
+  }
   const watched = ended || ratio >= 0.9
   const progress = watched ? 1 : ratio
   return {
-    changed: true,
-    item: {
-      ...item,
-      seasons,
-      episodes,
-      versions,
-      progress,
-      watched,
-      continueWatching: !watched && progress >= 0.005,
-      continueWatchingRank: !watched && progress >= 0.005 ? -1 : undefined,
-      lastPlayedAt: playedAt
-    }
+    ...item,
+    seasons,
+    episodes,
+    versions,
+    progress,
+    watched,
+    continueWatching: !watched && progress >= 0.005,
+    continueWatchingRank: !watched && progress >= 0.005 ? -1 : undefined,
+    lastPlayedAt: playedAt
   }
 }
 
@@ -845,7 +870,6 @@ function loadYouTubeApi(): Promise<YouTubeApi> {
 
 function YouTubeTrailer(props: {
   videoId: string
-  backdropStyle: CSSProperties
   muted: boolean
   onPlaybackStarted: () => void
   onAutoplayMuted: () => void
@@ -947,7 +971,6 @@ function YouTubeTrailer(props: {
 
   return (
     <div className={`library-detail-trailer-shell ${playbackStarted ? 'is-playing' : ''}`}>
-      <div className="library-detail-backdrop-image is-trailer-placeholder" style={props.backdropStyle} />
       <div className={`library-detail-trailer-host ${ready ? 'is-ready' : ''}`}>
         <div ref={playerHostRef} />
       </div>
@@ -958,6 +981,7 @@ function YouTubeTrailer(props: {
 
 function DetailPanelContent(props: {
   item: MediaItem
+  resumeEpisode?: MediaItem
   source: LibrarySource
   language: UiLanguage
   trailerSource: TrailerSource
@@ -986,7 +1010,14 @@ function DetailPanelContent(props: {
   onSearchPerson: (person: PersonCredit) => void
   onClose: () => void
 }): JSX.Element {
-  const backdropStyle: CSSProperties = { background: props.item.backdrop }
+  const zh = props.language === 'zh'
+  const backdrop = imageBackgroundUrl(props.item.backdrop) ? props.item.backdrop : props.item.poster
+  const hasArtwork = Boolean(imageBackgroundUrl(backdrop))
+  const genres = props.item.genres.filter((genre) => genre && genre !== '未分类')
+  const tagline = props.item.tagline === '等待刮削' ? '' : props.item.tagline
+  const placeholderOverview = props.item.overview === `本地媒体文件：${props.item.path}`
+    || props.item.overview === `本地电视剧合集：${props.item.title}`
+  const overviewText = placeholderOverview ? '' : props.item.overview
   const seasons = useMemo(
     () => [...(props.item.seasons ?? [])].sort((left, right) => compareMediaIndex(left.index, right.index)),
     [props.item.seasons]
@@ -997,8 +1028,29 @@ function DetailPanelContent(props: {
   const [selectedVersionId, setSelectedVersionId] = useState(props.item.id)
   const [selectedAudioStreamId, setSelectedAudioStreamId] = useState('')
   const [selectedSubtitleStreamId, setSelectedSubtitleStreamId] = useState('subtitle-auto')
-  const [metadataMenuOpen, setMetadataMenuOpen] = useState(false)
-  const [playlistMenuOpen, setPlaylistMenuOpen] = useState(false)
+  const [detailMenu, setDetailMenu] = useState<'playlist' | 'metadata' | null>(null)
+  const activeMenuRef = useRef<HTMLDivElement>(null)
+  const playlistMenuOpen = detailMenu === 'playlist'
+  const metadataMenuOpen = detailMenu === 'metadata'
+
+  useEffect(() => {
+    if (!detailMenu) return
+    function onPointerDown(event: PointerEvent) {
+      if (event.target instanceof Node && !activeMenuRef.current?.contains(event.target)) setDetailMenu(null)
+    }
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key !== 'Escape') return
+      activeMenuRef.current?.querySelector('button')?.focus()
+      setDetailMenu(null)
+    }
+    window.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [detailMenu])
+
   const [trailerPlaying, setTrailerPlaying] = useState(false)
   const [trailerPlaybackStarted, setTrailerPlaybackStarted] = useState(false)
   const initialTrailerUrls = useCallback((): string[] => [...new Set([
@@ -1026,7 +1078,11 @@ function DetailPanelContent(props: {
   const resolvedTrailerUrl = resolvedTrailerUrls[trailerUrlIndex]
   const trailerEmbedUrl = useMemo(() => embeddedTrailerUrl(resolvedTrailerUrl), [resolvedTrailerUrl])
   const trailerYouTubeId = useMemo(() => youtubeVideoId(resolvedTrailerUrl), [resolvedTrailerUrl])
-  const activeSeason = seasons.find((season) => season.id === activeSeasonId) ?? seasons[0]
+  const resumeEpisodeId = props.resumeEpisode?.id
+  const resumeCardRef = useRef<HTMLButtonElement>(null)
+  const activeSeason = seasons.find((season) => season.id === activeSeasonId)
+    ?? (resumeEpisodeId ? seasons.find((season) => season.episodes.some((episode) => episode.id === resumeEpisodeId)) : undefined)
+    ?? seasons[0]
   const seasonLabel = (index: string): string => index === 'SP'
     ? props.language === 'zh' ? '外传' : 'Specials'
     : index
@@ -1046,6 +1102,21 @@ function DetailPanelContent(props: {
   const selectedEpisodeVersion = expandedEpisodeVersions.find((version) => version.id === selectedEpisodeVersionId) ?? expandedEpisodeVersions[0]
   const playbackVersions = useMemo(() => [props.item, ...(props.item.versions ?? [])], [props.item])
   const selectedPlaybackVersion = playbackVersions.find((version) => version.id === selectedVersionId) ?? playbackVersions[0]
+  const playbackItem = props.resumeEpisode ?? props.item
+  const playbackProgress = playbackItem.progress
+  const resuming = playbackProgress > 0 && playbackProgress < 1
+  const resumeRow = useMemo(() => {
+    if (!resumeEpisodeId) return
+    for (const season of seasons) {
+      const row = season.episodes.find((episode) => episode.id === resumeEpisodeId)
+      if (row) return row
+    }
+    return props.item.episodes?.find((episode) => episode.id === resumeEpisodeId)
+  }, [resumeEpisodeId, seasons, props.item.episodes])
+  const resumeLabel = resumeRow
+    ? cleanJoin([resumeRow.index, resumeRow.title])
+    : props.resumeEpisode?.title || (zh ? '观看进度' : 'Watch progress')
+  const quality = mediaVersionLabel(resumeRow?.item ?? props.resumeEpisode ?? selectedPlaybackVersion)
   const versionOptions = playbackVersions.map((version, index) => ({
     key: version.id,
     label: mediaVersionLabel(version) || `${props.language === 'zh' ? '版本' : 'Version'} ${index + 1}`
@@ -1069,16 +1140,6 @@ function DetailPanelContent(props: {
     const match = id?.match(/(\d+)$/)
     return match ? Number(match[1]) : fallback
   }
-
-  useEffect(() => {
-    if (!seasons.length) {
-      if (activeSeasonId) setActiveSeasonId('')
-      return
-    }
-    if (!activeSeasonId || !seasons.some((season) => season.id === activeSeasonId)) {
-      setActiveSeasonId(seasons[0].id)
-    }
-  }, [activeSeasonId, seasons])
 
   useEffect(() => {
     trailerAbortControllerRef.current?.abort()
@@ -1180,6 +1241,14 @@ function DetailPanelContent(props: {
   }, [selectedPlaybackVersion.id, selectedPlaybackVersion.streamSpecs])
 
   useLayoutEffect(() => {
+    const card = resumeCardRef.current
+    const row = card?.parentElement
+    if (!card || !row) return
+    const previous = card.previousElementSibling ?? card
+    row.scrollLeft += previous.getBoundingClientRect().left - row.getBoundingClientRect().left
+  }, [activeSeasonSelectId, resumeEpisodeId])
+
+  useLayoutEffect(() => {
     const overview = overviewRef.current
     if (!overview) return undefined
     const updateOverflow = (): void => {
@@ -1191,7 +1260,7 @@ function DetailPanelContent(props: {
     const observer = new ResizeObserver(updateOverflow)
     observer.observe(overview)
     return () => observer.disconnect()
-  }, [overviewExpanded, props.item.id, props.item.overview])
+  }, [overviewExpanded, props.item.id, overviewText])
 
   function playMediaAndCloseTrailer(
     item: MediaItem,
@@ -1203,16 +1272,17 @@ function DetailPanelContent(props: {
     setTrailerPlaybackStarted(false)
     setTrailerMuted(false)
     postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: false })
-    props.onPlayIntent(item, audioTrackIndex, subtitleTrackIndex, startPositionRatio)
+    const isResumeEpisode = (item.providerItemId ?? item.id) === resumeEpisodeId
+    props.onPlayIntent(item, audioTrackIndex, subtitleTrackIndex, isResumeEpisode ? playbackProgress : startPositionRatio)
   }
 
   return (
     <DetailPanelLayout>
-      <div className="library-detail-backdrop">
+      <div className={`library-detail-backdrop${!hasArtwork && !trailerPlaying ? ' is-compact' : ''}`}>
+        {hasArtwork && <LibraryMediaArtwork background={backdrop} className="library-detail-backdrop-image" />}
         {trailerPlaying && trailerYouTubeId ? (
           <YouTubeTrailer
             videoId={trailerYouTubeId}
-            backdropStyle={backdropStyle}
             muted={trailerMuted}
             onPlaybackStarted={() => setTrailerPlaybackStarted(true)}
             onAutoplayMuted={() => {
@@ -1242,115 +1312,53 @@ function DetailPanelContent(props: {
               setTrailerPlaybackStarted(true)
             }}
           />
-        ) : (
-          <div className="library-detail-backdrop-image" style={backdropStyle} />
-        )}
-        {trailerPlaying ? (
-          <button
-            className={`library-trailer-mute ${trailerMuted ? 'is-muted' : ''}`}
-            type="button"
-            title={trailerMuted
-              ? (props.language === 'zh' ? '恢复声音' : 'Unmute')
-              : (props.language === 'zh' ? '静音' : 'Mute')}
-            aria-label={trailerMuted
-              ? (props.language === 'zh' ? '恢复声音' : 'Unmute')
-              : (props.language === 'zh' ? '静音' : 'Mute')}
-            onClick={() => {
-              const nextMuted = !trailerMuted
-              setTrailerMuted(nextMuted)
-              postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: nextMuted })
-            }}
-          >
-            {trailerMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
-          </button>
         ) : null}
-        {!trailerPlaying ? (
-          <button
-            className="library-detail-close"
-            type="button"
-            title={props.language === 'zh' ? '关闭详情' : 'Close details'}
-            onPointerDown={(event) => event.stopPropagation()}
-            onClick={(event) => {
-              event.stopPropagation()
-              props.onClose()
-            }}
-          >
-            <X size={15} />
-          </button>
-        ) : null}
-        {!trailerPlaybackStarted ? <div className="library-detail-gradient" /> : null}
-        {!trailerPlaybackStarted ? (
-          <div className="library-detail-copy">
-          <span className="library-source-pill">
-            {sourceIcon(props.source.kind, 13)}
-            {props.source.name}
-          </span>
-          <h2>{props.item.title}</h2>
-          <div className="library-metadata-line">
-            <span>
-              <Star size={13} />
-              {props.item.rating.toFixed(1)}
-            </span>
-            <span>{props.item.year}</span>
-            <span>{detailRuntime}</span>
-          </div>
-            <p>{props.item.originalTitle}</p>
-          </div>
-        ) : null}
+        <AnimatePresence>
+          {trailerPlaying && (
+            <m.button {...reveal}
+              className={`library-trailer-mute ${trailerMuted ? 'is-muted' : ''}`}
+              type="button"
+              title={trailerMuted ? (zh ? '恢复声音' : 'Unmute') : (zh ? '静音' : 'Mute')}
+              aria-label={trailerMuted ? (zh ? '恢复声音' : 'Unmute') : (zh ? '静音' : 'Mute')}
+              onClick={() => {
+                const nextMuted = !trailerMuted
+                setTrailerMuted(nextMuted)
+                postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: nextMuted })
+              }}
+            >
+              {trailerMuted ? <VolumeX size={17} /> : <Volume2 size={17} />}
+            </m.button>
+          )}
+        </AnimatePresence>
+        <button
+          className="library-detail-close"
+          type="button"
+          aria-label={zh ? '关闭详情' : 'Close details'}
+          title={zh ? '关闭详情' : 'Close details'}
+          onPointerDown={(event) => event.stopPropagation()}
+          onClick={(event) => {
+            event.stopPropagation()
+            props.onClose()
+          }}
+        >
+          <X size={18} />
+        </button>
+        <AnimatePresence>
+          {!trailerPlaybackStarted && (
+            <DetailIdentity item={props.item} runtime={detailRuntime} quality={quality} />
+          )}
+        </AnimatePresence>
       </div>
 
       <div className="library-detail-body" data-scroll-fade>
-        {props.item.type !== 'series' ? (
-          <><div className="library-version-row">
-          <span>{props.language === 'zh' ? '视频' : 'Video'}</span>
-          {playbackVersions.length > 1 ? (
-            <ToolbarSelect
-              className="library-version-select"
-              value={selectedPlaybackVersion.id}
-              options={versionOptions}
-              ariaLabel={props.language === 'zh' ? '选择播放版本' : 'Select playback version'}
-              onChange={setSelectedVersionId}
-            />
-          ) : (
-            <strong>{versionOptions[0]?.label}</strong>
-          )}
-        </div>
-        <div className="library-version-row">
-          <span>{props.language === 'zh' ? '音频' : 'Audio'}</span>
-          {audioOptions.length > 1 ? (
-            <ToolbarSelect
-              className="library-version-select"
-              value={selectedAudioStream?.id ?? audioOptions[0]?.key ?? ''}
-              options={audioOptions}
-              ariaLabel={props.language === 'zh' ? '预选音轨' : 'Preselect audio track'}
-              onChange={setSelectedAudioStreamId}
-            />
-          ) : (
-            <strong>{audioOptions[0]?.label || (props.language === 'zh' ? '自动' : 'Auto')}</strong>
-          )}
-        </div>
-        <div className="library-version-row">
-          <span>{props.language === 'zh' ? '字幕' : 'Subtitles'}</span>
-          {subtitleOptions.length > 1 ? (
-            <ToolbarSelect
-              className="library-version-select"
-              value={selectedSubtitleStream?.id ?? selectedSubtitleStreamId}
-              options={subtitleOptions}
-              ariaLabel={props.language === 'zh' ? '预选字幕' : 'Preselect subtitles'}
-              onChange={setSelectedSubtitleStreamId}
-            />
-          ) : (
-            <strong>{props.language === 'zh' ? '关' : 'Off'}</strong>
-          )}
-          </div></>
-        ) : null}
+        {resuming && <DetailProgress value={playbackProgress} label={resumeLabel} zh={zh} />}
         <div className={`library-detail-actions ${props.item.type === 'series' ? 'is-series' : ''}`}>
           <button
             className="library-primary-action"
             type="button"
             disabled={props.isResolvingPlayback || props.item.availability === 'missing'}
             onClick={() => playMediaAndCloseTrailer(
-              selectedPlaybackVersion,
+              props.resumeEpisode ?? selectedPlaybackVersion,
               props.item.type === 'series' ? -2 : streamIndex(selectedAudioStream?.id, -2),
               props.item.type === 'series'
                 ? -2
@@ -1359,11 +1367,11 @@ function DetailPanelContent(props: {
                   : selectedSubtitleStreamId === 'subtitle-off'
                     ? -1
                     : selectedSubtitleStream ? streamIndex(selectedSubtitleStream.id, -2) : -2,
-              props.item.progress
+              playbackProgress
             )}
           >
-            <Play size={17} />
-            <span>{props.item.progress > 0 && props.item.progress < 1 ? '继续播放' : '播放'}</span>
+            <Play size={16} fill="currentColor" />
+            <span>{resuming ? (zh ? '继续播放' : 'Resume') : (zh ? '播放' : 'Play')}</span>
           </button>
           <button
             className={`library-trailer-action ${trailerPlaying ? 'is-active' : ''}`}
@@ -1378,11 +1386,11 @@ function DetailPanelContent(props: {
                 : undefined}
             onClick={() => { void toggleTrailer() }}
           >
-            <Film size={17} />
-            <span>{isResolvingTrailer ? (props.language === 'zh' ? '查找中…' : 'Finding…') : (props.language === 'zh' ? '预告片' : 'Trailer')}</span>
+            <Film size={16} />
+            <span>{isResolvingTrailer ? (props.language === 'zh' ? '查找中…' : 'Finding…') : trailerPlaying ? (zh ? '关闭预告' : 'Close trailer') : (zh ? '预告片' : 'Trailer')}</span>
           </button>
         </div>
-        <div className="library-utility-actions">
+        <div className={`library-utility-actions${props.source.kind === 'Emby' ? ' is-remote' : ''}`}>
           <button
             className={`library-tool-action library-favorite-action ${props.item.favorite ? 'is-favorite' : ''}`}
             type="button"
@@ -1393,28 +1401,30 @@ function DetailPanelContent(props: {
             <Heart size={18} fill={props.item.favorite ? 'currentColor' : 'none'} />
             <span>{props.item.favorite ? (props.language === 'zh' ? '已收藏' : 'Favorited') : (props.language === 'zh' ? '收藏' : 'Favorite')}</span>
           </button>
-          <div className="library-detail-menu">
+          <div className="library-detail-menu" ref={playlistMenuOpen ? activeMenuRef : undefined}>
             <button
               className="library-tool-action"
               type="button"
               title={props.language === 'zh' ? '管理片单' : 'Manage playlists'}
               aria-expanded={playlistMenuOpen}
-              onClick={() => setPlaylistMenuOpen((open) => !open)}
+              onClick={() => setDetailMenu(playlistMenuOpen ? null : 'playlist')}
             >
               <ListPlus size={18} />
               <span>{props.language === 'zh' ? '片单' : 'Playlists'}</span>
             </button>
-            {playlistMenuOpen ? (
-              <div className="library-detail-menu-panel library-playlist-menu-panel">
-                {props.playlists.map((playlist) => {
-                  const selected = props.item.playlistIds?.includes(playlist.id) || (props.item.inPlaylist && playlist.id === WATCH_LATER_PLAYLIST_ID)
-                  return <button className={selected ? 'is-active' : ''} type="button" key={playlist.id} onClick={() => props.onTogglePlaylist(props.item, playlist.id)}>
-                    <span>{selected ? '✓' : '+'}</span><span>{playlist.name}</span>
-                  </button>
-                })}
-                <button type="button" onClick={() => props.onCreatePlaylist(props.item)}><span>+</span><span>{props.language === 'zh' ? '新建片单' : 'New playlist'}</span></button>
-              </div>
-            ) : null}
+            <AnimatePresence>
+              {playlistMenuOpen ? (
+                <m.div {...reveal} className="library-detail-menu-panel library-playlist-menu-panel">
+                  {props.playlists.map((playlist) => {
+                    const selected = props.item.playlistIds?.includes(playlist.id) || (props.item.inPlaylist && playlist.id === WATCH_LATER_PLAYLIST_ID)
+                    return <button className={selected ? 'is-active' : ''} type="button" key={playlist.id} onClick={() => props.onTogglePlaylist(props.item, playlist.id)}>
+                      <span>{selected ? '✓' : '+'}</span><span>{playlist.name}</span>
+                    </button>
+                  })}
+                  <button type="button" onClick={() => { setDetailMenu(null); props.onCreatePlaylist(props.item) }}><span>+</span><span>{props.language === 'zh' ? '新建片单' : 'New playlist'}</span></button>
+                </m.div>
+              ) : null}
+            </AnimatePresence>
           </div>
           {props.canScrapeMetadata ? (
             <button
@@ -1428,176 +1438,207 @@ function DetailPanelContent(props: {
               <span>{props.language === 'zh' ? '刮削' : 'Scrape'}</span>
             </button>
           ) : null}
-          <button
-            className="library-tool-action is-danger"
-            type="button"
-            title={props.language === 'zh' ? '从媒体库移除' : 'Remove from library'}
-            disabled={props.source.kind === 'Emby'}
-            onClick={() => props.onRemoveFromLibrary(props.item)}
-          >
-            <Trash2 size={18} />
-            <span>{props.language === 'zh' ? '删除' : 'Remove'}</span>
-          </button>
+          {props.source.kind !== 'Emby' && (
+            <button
+              className="library-tool-action is-danger"
+              type="button"
+              title={props.language === 'zh' ? '从媒体库移除' : 'Remove from library'}
+              onClick={() => props.onRemoveFromLibrary(props.item)}
+            >
+              <Trash2 size={18} />
+              <span>{props.language === 'zh' ? '删除' : 'Remove'}</span>
+            </button>
+          )}
           {props.canEditMetadata ? (
-            <div className="library-detail-menu">
+            <div className="library-detail-menu" ref={metadataMenuOpen ? activeMenuRef : undefined}>
               <button
                 className={`library-tool-action ${metadataMenuOpen ? 'is-active' : ''}`}
                 type="button"
                 title="更多"
                 aria-expanded={metadataMenuOpen}
-                onClick={() => setMetadataMenuOpen((open) => !open)}
+                onClick={() => setDetailMenu(metadataMenuOpen ? null : 'metadata')}
               >
                 <MoreHorizontal size={18} />
                 <span>{props.language === 'zh' ? '更多' : 'More'}</span>
               </button>
-              {metadataMenuOpen ? (
-                <div className="library-detail-menu-panel">
-                  <button type="button" onClick={() => { setMetadataMenuOpen(false); props.onEditMetadata(props.item) }}>修改元数据</button>
-                  <button type="button" onClick={() => { setMetadataMenuOpen(false); props.onClearMetadata(props.item) }}>删除元数据</button>
-                </div>
-              ) : null}
+              <AnimatePresence>
+                {metadataMenuOpen ? (
+                  <m.div {...reveal} className="library-detail-menu-panel">
+                    <button type="button" onClick={() => { setDetailMenu(null); props.onEditMetadata(props.item) }}>修改元数据</button>
+                    <button type="button" onClick={() => { setDetailMenu(null); props.onClearMetadata(props.item) }}>删除元数据</button>
+                  </m.div>
+                ) : null}
+              </AnimatePresence>
             </div>
-          ) : (
-            <button className="library-tool-action" type="button" title="更多" disabled={props.source.kind === 'Emby'}>
-              <MoreHorizontal size={18} />
-              <span>{props.language === 'zh' ? '更多' : 'More'}</span>
-            </button>
-          )}
-        </div>
-
-        {props.playIntent ? <div className="library-intent">{props.playIntent}</div> : null}
-
-        {props.canScrapeMetadata ? (
-          <div className={`library-match-status ${props.item.metadataLocked ? 'is-locked' : ''}`}>
-            <div>
-              <SearchCheck size={15} />
-              <span>{props.item.metadataProvider
-                ? `${props.language === 'zh' ? '识别为' : 'Matched as'}：${props.item.metadataMatchTitle || props.item.title}`
-                : (props.language === 'zh' ? '尚未识别元数据' : 'Metadata not identified')}</span>
-            </div>
-            <div>
-              <button type="button" disabled={props.isScrapingMetadata || props.item.metadataLocked} onClick={() => props.onRematchIntent(props.item)}>{props.language === 'zh' ? '重新识别' : 'Re-identify'}</button>
-              <button type="button" disabled={props.isScrapingMetadata || props.item.metadataLocked} onClick={() => props.onSearchMatch(props.item)}>{props.language === 'zh' ? '搜索并选择' : 'Search & select'}</button>
-              <button type="button" className={props.item.metadataLocked ? 'is-active' : ''} onClick={() => props.onToggleMetadataLock(props.item)}>
-                <LockKeyhole size={13} />
-                {props.item.metadataLocked ? (props.language === 'zh' ? '已锁定' : 'Locked') : (props.language === 'zh' ? '锁定元数据' : 'Lock metadata')}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        <div className="library-genre-row">
-          {props.item.genres.map((genre) => <span key={genre}>{genre}</span>)}
-        </div>
-
-        <p className="library-tagline">{props.item.tagline}</p>
-        <div className="library-overview-block">
-          <p
-            ref={overviewRef}
-            className={`library-overview ${overviewExpanded ? 'is-expanded' : 'is-collapsed'}`}
-            style={{ '--overview-expanded-height': `${overviewExpandedHeight}px` } as CSSProperties}
-          >
-            {props.item.overview}
-          </p>
-          {overviewOverflowing || overviewExpanded ? (
-            <button type="button" onClick={() => setOverviewExpanded((expanded) => !expanded)}>
-              {overviewExpanded
-                ? props.language === 'zh' ? '收起' : 'Collapse'
-                : props.language === 'zh' ? '展开' : 'More'}
-            </button>
           ) : null}
         </div>
 
+        <AnimatePresence mode="wait">
+          {props.playIntent && <m.div {...reveal} key={props.playIntent} className="library-intent">{props.playIntent}</m.div>}
+        </AnimatePresence>
         {props.item.availability === 'missing' ? (
           <div className="library-missing-warning">{props.language === 'zh' ? '扫描时未找到这个文件，播放已禁用。重新出现后会自动恢复。' : 'This file was not found during the last scan. Playback will return when it becomes available.'}</div>
         ) : null}
 
-        <div className="library-info-list">
-          <div>
-            <span>来源</span>
-            <strong>{sourceKindLabel(props.source.kind)} · {props.source.location || '未配置'}</strong>
-          </div>
-          <div>
-            <span>国家</span>
-            <strong>{props.item.country}</strong>
-          </div>
-          <div>
-            <span>状态</span>
-            <strong>{props.item.watched ? '已看完' : props.item.progress > 0 ? '观看中' : '未观看'}</strong>
-          </div>
-        </div>
-
         {seasons.length || props.item.episodes?.length ? (
           <section className="library-episode-section">
             <div className="library-section-heading">
-              <span>{seasons.length ? '分季分集' : '剧集'}</span>
-              <span className="library-section-count">共 {episodeRows.length} 集</span>
-            </div>
-            {seasons.length ? (
-              <div className="library-season-select-row">
-                {seasons.length > 1 ? (
-                  <ToolbarSelect
-                    className="library-season-select"
-                    value={activeSeasonSelectId}
-                    options={seasonOptions}
-                    ariaLabel="选择季"
-                    onChange={setActiveSeasonId}
-                  />
-                ) : (
-                  <span className="library-season-badge">{seasonLabel(activeSeason?.index ?? 'S1')}</span>
-                )}
-              </div>
-            ) : null}
-            <LibraryHorizontalScroller className="library-episode-row">
-              {episodeRows.map((episode) => (
-                <button
-                  className="library-episode-card"
-                  type="button"
-                  disabled={props.isResolvingPlayback || !episode.item}
-                  key={episode.id}
-                  onClick={() => {
-                    if (!episode.item) return
-                    if (episode.item.versions?.length) {
-                      setExpandedEpisodeId((current) => current === episode.id ? '' : episode.id)
-                      setSelectedEpisodeVersionId(episode.item.id)
-                      return
-                    }
-                    playMediaAndCloseTrailer(episode.item, -2, -2)
-                  }}
-                >
-                  <LibraryMediaArtwork background={episode.poster} className="library-episode-thumb">
-                    <Play size={18} />
-                  </LibraryMediaArtwork>
-                  <span>{episode.index}</span>
-                  <strong>{episode.title}</strong>
-                  <small>{episode.duration}</small>
-                </button>
-              ))}
-            </LibraryHorizontalScroller>
-            {expandedEpisode?.item?.versions?.length ? (
-              <div className="library-episode-version-picker">
-                <span>{props.language === 'zh' ? `${expandedEpisode.title} · 选择版本` : `${expandedEpisode.title} · Select version`}</span>
-                <div>
-                  <button className="library-episode-version-play" type="button" onClick={() => selectedEpisodeVersion && playMediaAndCloseTrailer(selectedEpisodeVersion, -2, -2, expandedEpisode.item?.progress ?? selectedEpisodeVersion.progress)}>
-                    <Play size={14} />{props.language === 'zh' ? '播放' : 'Play'}
-                  </button>
-                  <ToolbarSelect
-                    className="library-version-select"
-                    value={selectedEpisodeVersion?.id ?? expandedEpisode.item.id}
-                    options={expandedEpisodeVersions.map((version) => ({ key: version.id, label: mediaVersionLabel(version) }))}
-                    ariaLabel={props.language === 'zh' ? '选择剧集版本' : 'Select episode version'}
-                    onChange={setSelectedEpisodeVersionId}
-                  />
+              <span>{zh ? '选集' : 'Episodes'}</span>
+              <small>{zh ? `${episodeRows.length} 集` : episodeRows.length}</small>
+              {seasons.length ? (
+                <div className="library-season-select-row">
+                  {seasons.length > 1 ? (
+                    <ToolbarSelect
+                      className="library-season-select"
+                      value={activeSeasonSelectId}
+                      options={seasonOptions}
+                      ariaLabel={zh ? '选择季' : 'Select season'}
+                      onChange={setActiveSeasonId}
+                    />
+                  ) : (
+                    <span className="library-season-badge">{seasonLabel(activeSeason?.index ?? 'S1')}</span>
+                  )}
                 </div>
-              </div>
-            ) : null}
+              ) : null}
+            </div>
+            <SlidingPages index={seasonOptions.findIndex((season) => season.key === activeSeasonSelectId)}>
+              <LibraryHorizontalScroller className="library-episode-row">
+                {episodeRows.map((episode) => (
+                  <button
+                    className="library-episode-card"
+                    ref={episode.id === resumeEpisodeId ? resumeCardRef : undefined}
+                    aria-current={episode.id === resumeEpisodeId ? 'true' : undefined}
+                    type="button"
+                    disabled={props.isResolvingPlayback || !episode.item}
+                    key={episode.id}
+                    onClick={() => {
+                      if (!episode.item) return
+                      if (episode.item.versions?.length) {
+                        setExpandedEpisodeId((current) => current === episode.id ? '' : episode.id)
+                        setSelectedEpisodeVersionId(episode.item.id)
+                        return
+                      }
+                      playMediaAndCloseTrailer(episode.item, -2, -2)
+                    }}
+                  >
+                    <LibraryMediaArtwork background={episode.poster} className="library-episode-thumb">
+                      <Play size={16} fill="currentColor" />
+                      {episode.duration && <small>{episode.duration}</small>}
+                      {episode.id === resumeEpisodeId && resuming && (
+                        <m.i className="episode-progress" initial={{ scaleX: 0 }} animate={{ scaleX: playbackProgress }}
+                          transition={{ duration: 0.62, ease: fluid }} />
+                      )}
+                    </LibraryMediaArtwork>
+                    <span>{episode.index}</span>
+                    <strong title={episode.title}>{episode.title}</strong>
+                  </button>
+                ))}
+              </LibraryHorizontalScroller>
+            </SlidingPages>
+            <DetailExpansion>
+              {expandedEpisode?.item?.versions?.length ? (
+                <div className="library-episode-version-picker" key={expandedEpisode.id}>
+                  <span>{props.language === 'zh' ? `${expandedEpisode.title} · 选择版本` : `${expandedEpisode.title} · Select version`}</span>
+                  <div>
+                    <button className="library-episode-version-play" type="button" onClick={() => selectedEpisodeVersion && playMediaAndCloseTrailer(selectedEpisodeVersion, -2, -2, expandedEpisode.item?.progress ?? selectedEpisodeVersion.progress)}>
+                      <Play size={14} />{props.language === 'zh' ? '播放' : 'Play'}
+                    </button>
+                    <ToolbarSelect
+                      className="library-version-select"
+                      value={selectedEpisodeVersion?.id ?? expandedEpisode.item.id}
+                      options={expandedEpisodeVersions.map((version) => ({ key: version.id, label: mediaVersionLabel(version) }))}
+                      ariaLabel={props.language === 'zh' ? '选择剧集版本' : 'Select episode version'}
+                      onChange={setSelectedEpisodeVersionId}
+                    />
+                  </div>
+                </div>
+              ) : null}
+            </DetailExpansion>
           </section>
         ) : null}
+
+        {props.item.type !== 'series' && (
+          <DetailDisclosure title={zh ? '播放选项' : 'Playback options'} icon={<Settings2 size={16} />}
+            summary={cleanJoin([versionOptions.find((option) => option.key === selectedPlaybackVersion.id)?.label ?? '',
+              selectedAudioStream?.title ?? ''])}>
+            <div className="library-version-row">
+              <span>{props.language === 'zh' ? '视频' : 'Video'}</span>
+              {playbackVersions.length > 1 ? (
+                <ToolbarSelect
+                  className="library-version-select"
+                  value={selectedPlaybackVersion.id}
+                  options={versionOptions}
+                  ariaLabel={props.language === 'zh' ? '选择播放版本' : 'Select playback version'}
+                  onChange={setSelectedVersionId}
+                />
+              ) : (
+                <strong>{versionOptions[0]?.label}</strong>
+              )}
+            </div>
+            <div className="library-version-row">
+              <span>{props.language === 'zh' ? '音频' : 'Audio'}</span>
+              {audioOptions.length > 1 ? (
+                <ToolbarSelect
+                  className="library-version-select"
+                  value={selectedAudioStream?.id ?? audioOptions[0]?.key ?? ''}
+                  options={audioOptions}
+                  ariaLabel={props.language === 'zh' ? '预选音轨' : 'Preselect audio track'}
+                  onChange={setSelectedAudioStreamId}
+                />
+              ) : (
+                <strong>{audioOptions[0]?.label || (props.language === 'zh' ? '自动' : 'Auto')}</strong>
+              )}
+            </div>
+            <div className="library-version-row">
+              <span>{props.language === 'zh' ? '字幕' : 'Subtitles'}</span>
+              {subtitleOptions.length > 1 ? (
+                <ToolbarSelect
+                  className="library-version-select"
+                  value={selectedSubtitleStream?.id ?? selectedSubtitleStreamId}
+                  options={subtitleOptions}
+                  ariaLabel={props.language === 'zh' ? '预选字幕' : 'Preselect subtitles'}
+                  onChange={setSelectedSubtitleStreamId}
+                />
+              ) : (
+                <strong>{props.language === 'zh' ? '关' : 'Off'}</strong>
+              )}
+            </div>
+          </DetailDisclosure>
+        )}
+
+        {(genres.length > 0 || tagline || overviewText) && (
+          <section className="library-synopsis">
+            {genres.length > 0 && (
+              <div className="library-genre-row">
+                {genres.map((genre) => <span key={genre}>{genre}</span>)}
+              </div>
+            )}
+            {tagline && <p className="library-tagline">{tagline}</p>}
+            {overviewText && (
+              <div className="library-overview-block">
+                <p
+                  ref={overviewRef}
+                  className={`library-overview ${overviewExpanded ? 'is-expanded' : 'is-collapsed'}`}
+                  style={{ '--overview-expanded-height': `${overviewExpandedHeight}px` } as CSSProperties}
+                >
+                  {overviewText}
+                </p>
+                {overviewOverflowing || overviewExpanded ? (
+                  <button type="button" onClick={() => setOverviewExpanded((expanded) => !expanded)}>
+                    {overviewExpanded
+                      ? props.language === 'zh' ? '收起' : 'Collapse'
+                      : props.language === 'zh' ? '展开' : 'More'}
+                  </button>
+                ) : null}
+              </div>
+            )}
+          </section>
+        )}
 
         {props.item.cast?.length ? (
           <section className="library-detail-section">
             <div className="library-section-heading">
-              <span>演职人员</span>
+              <span>{zh ? '演职人员' : 'Cast & crew'}</span>
             </div>
             <LibraryHorizontalScroller className="library-cast-row">
               {props.item.cast.map((person) => (
@@ -1614,7 +1655,7 @@ function DetailPanelContent(props: {
         {props.item.similarItems?.length ? (
           <section className="library-detail-section">
             <div className="library-section-heading">
-              <span>更多类似</span>
+              <span>{zh ? '相关推荐' : 'More like this'}</span>
             </div>
             <LibraryHorizontalScroller className="library-similar-row">
               {props.item.similarItems.map((item) => (
@@ -1628,13 +1669,25 @@ function DetailPanelContent(props: {
           </section>
         ) : null}
 
-        {props.item.streamSpecs?.length ? (
-          <section className="library-detail-section">
-            <div className="library-section-heading">
-              <span>媒体流信息</span>
+        <DetailDisclosure title={zh ? '媒体信息' : 'Media info'} icon={sourceIcon(props.source.kind)}
+          summary={cleanJoin([...new Set([sourceKindLabel(props.source.kind), props.source.name])])}>
+          <div className="library-info-list">
+            <div>
+              <span>{zh ? '来源' : 'Source'}</span>
+              <strong title={props.source.location}>{props.source.location || props.source.name}</strong>
             </div>
+            {props.source.kind !== 'Emby' && props.item.type !== 'series' && selectedPlaybackVersion.path && (
+              <div><span>{zh ? '文件' : 'File'}</span><strong title={selectedPlaybackVersion.path}>{selectedPlaybackVersion.path}</strong></div>
+            )}
+            {props.item.country && props.item.country !== '本地' && <div><span>{zh ? '国家' : 'Country'}</span><strong>{props.item.country}</strong></div>}
+            <div>
+              <span>{zh ? '状态' : 'Status'}</span>
+              <strong>{playbackItem.watched ? (zh ? '已看完' : 'Watched') : resuming ? (zh ? '观看中' : 'In progress') : (zh ? '未观看' : 'Unwatched')}</strong>
+            </div>
+          </div>
+          {selectedPlaybackVersion.streamSpecs?.length ? (
             <div className="library-stream-grid">
-              {props.item.streamSpecs.map((stream) => (
+              {selectedPlaybackVersion.streamSpecs.map((stream) => (
                 <div className="library-stream-card" key={stream.id}>
                   <div className="library-stream-card-title">
                     {stream.type === 'video' ? <Tv size={14} /> : stream.type === 'audio' ? <Database size={14} /> : <Languages size={14} />}
@@ -1654,15 +1707,36 @@ function DetailPanelContent(props: {
                 </div>
               ))}
             </div>
-          </section>
+          ) : null}
+        </DetailDisclosure>
+
+        {props.canScrapeMetadata ? (
+          <div className={`library-match-status ${props.item.metadataLocked ? 'is-locked' : ''}`}>
+            <div>
+              <SearchCheck size={15} />
+              <span>{props.item.metadataProvider
+                ? `${props.language === 'zh' ? '识别为' : 'Matched as'}：${props.item.metadataMatchTitle || props.item.title}`
+                : (props.language === 'zh' ? '尚未识别元数据' : 'Metadata not identified')}</span>
+            </div>
+            <div>
+              <button type="button" disabled={props.isScrapingMetadata || props.item.metadataLocked} onClick={() => props.onRematchIntent(props.item)}>{props.language === 'zh' ? '重新识别' : 'Re-identify'}</button>
+              <button type="button" disabled={props.isScrapingMetadata || props.item.metadataLocked} onClick={() => props.onSearchMatch(props.item)}>{props.language === 'zh' ? '搜索并选择' : 'Search & select'}</button>
+              <button type="button" className={props.item.metadataLocked ? 'is-active' : ''} onClick={() => props.onToggleMetadataLock(props.item)}>
+                <LockKeyhole size={13} />
+                {props.item.metadataLocked ? (props.language === 'zh' ? '已锁定' : 'Locked') : (props.language === 'zh' ? '锁定元数据' : 'Lock metadata')}
+              </button>
+            </div>
+          </div>
         ) : null}
       </div>
 
-      {props.isResolvingPlayback ? (
-        <div className="library-detail-loading" role="status" aria-label="正在解析播放">
-          <span />
-        </div>
-      ) : null}
+      <AnimatePresence>
+        {props.isResolvingPlayback && (
+          <m.div {...fade} className="library-detail-loading" role="status" aria-label={zh ? '正在解析播放' : 'Loading media'}>
+            <span />
+          </m.div>
+        )}
+      </AnimatePresence>
     </DetailPanelLayout>
   )
 }
@@ -1689,10 +1763,9 @@ function MetadataEditorDialog(props: {
   }
 
   return (
-    <div className="library-metadata-editor-backdrop" role="presentation" onMouseDown={props.onClose}>
-      <form
+    <m.div {...fade} className="library-metadata-editor-backdrop" role="presentation" onMouseDown={props.onClose}>
+      <m.form {...reveal}
         className="library-metadata-editor"
-        data-scroll-fade
         onSubmit={submitForm}
         onMouseDown={(event) => event.stopPropagation()}
       >
@@ -1706,7 +1779,7 @@ function MetadataEditorDialog(props: {
           </button>
         </div>
 
-        <div className="library-metadata-editor-grid">
+        <div className="library-metadata-editor-grid" data-scroll-fade>
           <label className="library-metadata-editor-field">
             <span>标题</span>
             <input autoFocus value={form.title} onChange={(event) => updateField('title', event.target.value)} />
@@ -1787,22 +1860,11 @@ function MetadataEditorDialog(props: {
             <span>{props.saving ? '保存中' : '保存'}</span>
           </button>
         </div>
-      </form>
-    </div>
+      </m.form>
+    </m.div>
   )
 }
 
-function EmptyDetail(): JSX.Element {
-  return (
-    <aside className="library-detail library-detail-empty">
-      <div>
-        <Film size={28} />
-        <strong>未选择媒体</strong>
-        <span>接入真实媒体源后会显示详情</span>
-      </div>
-    </aside>
-  )
-}
 
 const settingsCopy: Record<UiLanguage, {
   settings: string
@@ -1880,7 +1942,7 @@ const settingsCopy: Record<UiLanguage, {
     displayPassthrough: '显示直通',
     displayPassthroughCaption: '全局默认。播放器会根据片源规格选择显示输出，并在停止播放时恢复。',
     autoDisplayFormat: '自动匹配显示格式',
-    autoDisplayFormatCaption: '根据片源自动切换 Windows 与播放器 HDR，播放结束后恢复原始显示状态。',
+    autoDisplayFormatCaption: '根据片源切换播放器和所有支持 HDR 的屏幕，播放结束或关闭此功能时分别恢复各屏幕原有设置。',
     displayMetadataPassthrough: '显示元数据直通（Beta）',
     displayMetadataPassthroughCaption: '向电视传递 HDR 母版色域、MaxCLL 和 MaxFALL 元数据。',
     hdrDisplayPeak: 'HDR 显示峰值',
@@ -1941,7 +2003,7 @@ const settingsCopy: Record<UiLanguage, {
     displayPassthrough: 'Display passthrough',
     displayPassthroughCaption: 'Global default. Match the display output to the source and restore it when playback stops.',
     autoDisplayFormat: 'Automatically match display format',
-    autoDisplayFormatCaption: 'Switch Windows and player HDR for the current media, then restore the original display state.',
+    autoDisplayFormatCaption: 'Match HDR to the video on all supported displays and restore each display’s original setting when playback ends.',
     displayMetadataPassthrough: 'Display metadata passthrough (Beta)',
     displayMetadataPassthroughCaption: 'Pass HDR mastering primaries, MaxCLL, and MaxFALL metadata to the TV.',
     hdrDisplayPeak: 'HDR display peak',
@@ -2050,13 +2112,6 @@ function LibrarySettingsPage(props: {
 
   return (
     <section className="library-settings-page">
-      <div className="library-settings-heading">
-        <Settings2 size={20} />
-        <div>
-          <span>{t.globalSettings}</span>
-          <h2>{t.settings}</h2>
-        </div>
-      </div>
 
       <section className="library-settings-panel library-language-panel">
         <div className="library-settings-panel-title">
@@ -2339,8 +2394,8 @@ function LibrarySettingsPage(props: {
             </button>
           ))}
         </div>
-        {props.trailerSettings.source === 'bilibili' ? (
-          <>
+        <DetailExpansion>
+          {props.trailerSettings.source === 'bilibili' && (
             <label className="library-settings-field library-trailer-keyword-field">
               <span>{t.bilibiliKeyword}</span>
               <input
@@ -2353,8 +2408,8 @@ function LibrarySettingsPage(props: {
               />
               <small>{t.bilibiliKeywordHint}</small>
             </label>
-          </>
-        ) : null}
+          )}
+        </DetailExpansion>
         <label className="library-checkbox-option library-trailer-preference">
           <input
             type="checkbox"
@@ -2449,6 +2504,8 @@ export default function LibraryApp(): JSX.Element {
   const [homeSections, setHomeSections] = useState<LibraryHomeSection[]>([])
   const [activeNav, setActiveNav] = useState<NavKey>(initialActiveNav)
   const [activeView, setActiveView] = useState<LibraryView>('home')
+  // The tab responds immediately. Reflow the results when their data is ready.
+  const [listedView, setListedView] = useState<LibraryView>('home')
   const [sortKey, setSortKey] = useState<SortKey>('recent')
   const [sortOrder, setSortOrder] = useState<SortOrder>('descending')
   const [mediaFilter, setMediaFilter] = useState<MediaFilterKey>('all')
@@ -2458,7 +2515,8 @@ export default function LibraryApp(): JSX.Element {
   const [activeLibraryViewId, setActiveLibraryViewId] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [isDetailOpen, setIsDetailOpen] = useState(false)
-  const listingSectionRef = useRef<HTMLElement | null>(null)
+  const listingSectionRef = useRef<HTMLDivElement | null>(null)
+  const libraryMainRef = useRef<HTMLElement>(null)
   const [sourceSetupMode, setSourceSetupMode] = useState<SourceSetupMode>(() => savedConnection ? 'hidden' : 'select')
   const [connectionName, setConnectionName] = useState(() => savedConnection?.name ?? '')
   const [serverProtocol, setServerProtocol] = useState<ServerProtocol>(() => savedAddress?.protocol ?? 'http')
@@ -2546,8 +2604,12 @@ export default function LibraryApp(): JSX.Element {
   const taskRetryRef = useRef<Map<string, () => void>>(new Map())
   const taskNativeCancelRef = useRef<Map<string, () => void>>(new Map())
   const taskAbortControllerRef = requestCancellation.tasks
-  const dissolvedCollectionPathsRef = useRef<Set<string>>(loadDissolvedCollectionPaths())
+  const dissolvedCollectionPathsRef = useRef(useMemo(loadDissolvedCollectionPaths, []))
+  const progressTargetRef = useRef<ReturnType<typeof progressTarget>>()
   const detailItemsByIdRef = useRef(detailItemsById)
+  const queueRef = useRef<ReturnType<typeof createPlaybackQueue>>()
+  const playMediaRef = useRef(playMediaItem)
+  playMediaRef.current = playMediaItem
   const mergeCachedDuplicateMetadataRef = useRef(mergeCachedDuplicateMetadata)
   const beginSourceScanRef = useRef(beginSourceScan)
   const completeSourceScanFolderRef = useRef(completeSourceScanFolder)
@@ -3128,33 +3190,50 @@ export default function LibraryApp(): JSX.Element {
     }
 
     const unsubscribe = subscribeNativeMessages((message) => {
-      if (message.type === 'command' && message.command === 'localPlaybackProgress') {
+      if (message.type === 'command' && message.command === 'requestPlaybackQueue') {
+        const current = queueRef.current
+        if (current && playbackLocationKey(current.path) === playbackLocationKey(message.path)) {
+          postNativeCommand({ type: 'command', command: 'playbackQueue', queue: current.queue, requestId: message.requestId })
+        }
+      } else if (message.type === 'command' && message.command === 'playQueueItem') {
+        const current = queueRef.current
+        if (!current || current.queue.id !== message.queueId) return
+        const episode = current.playable[message.index]?.item
+        if (!episode) return
+        const item = allItemsRef.current.find((row) => row.sourceId === episode.sourceId && row.id === episode.id) ?? episode
+        void playMediaRef.current(item, -2, -2, item.progress < 1 ? item.progress : 0, current.parent).then((ok) => {
+          if (!ok) postNativeCommand({ type: 'command', command: 'playbackQueue', queue: current.queue, requestId: message.requestId, failed: true })
+        })
+      } else if (message.type === 'command' && message.command === 'localPlaybackProgress') {
         const ratio = message.durationMs > 0 ? Math.max(0, Math.min(1, message.positionMs / message.durationMs)) : 0
         const ended = message.playbackState === 'Ended'
         const playedAt = Date.now()
-        const changed: MediaItem[] = []
-        const nextItems = allItemsRef.current.map((candidate) => {
-          const updated = applyPlaybackProgress(
-            candidate,
-            message.path,
-            message.providerItemId,
-            ratio,
-            ended,
-            playedAt
-          )
-          if (updated.changed) changed.push(updated.item)
-          return updated.item
+        const match = progressTarget(message.path, message.providerItemId)
+        const previous = progressTargetRef.current
+        const target = previous?.path === match.path && previous.providerId === match.providerId ? previous : match
+        progressTargetRef.current = target
+        const changed = new Map<string, MediaItem>()
+        const nextItems = mapChanged(allItemsRef.current, (candidate) => {
+          const updated = applyPlaybackProgress(candidate, target, ratio, ended, playedAt)
+          if (updated === candidate) return candidate
+          // A progress report can arrive before an older snapshot has refreshed from Emby.
+          const detail = detailItemsByIdRef.current.get(candidate.id)
+          if (!updated.seriesId && detail?.sourceId === candidate.sourceId && detail.seriesId) {
+            updated.seriesId = detail.seriesId
+          }
+          changed.set(updated.id, updated)
+          return updated
         })
         if (message.providerItemId) {
           debugLibraryPlayback(
-            `emby local progress ${changed.length ? 'applied' : 'unmatched'} itemId=${message.providerItemId} positionMs=${Math.round(message.positionMs)}`
+            `emby local progress ${changed.size ? 'applied' : 'unmatched'} itemId=${message.providerItemId} positionMs=${Math.round(message.positionMs)}`
           )
         }
-        if (!changed.length) return
+        if (!changed.size) return
         allItemsRef.current = nextItems
         setAllItems(nextItems)
         setVisibleItems((current) => {
-          const updated = current.map((candidate) => changed.find((item) => item.id === candidate.id) ?? candidate)
+          const updated = mapChanged(current, (candidate) => changed.get(candidate.id) ?? candidate)
           return activeNavRef.current === 'continue'
             ? sortContinueWatchingItems(updated.filter((item) => item.continueWatching || (item.progress > 0 && item.progress < 1)))
             : updated
@@ -3364,6 +3443,12 @@ export default function LibraryApp(): JSX.Element {
     const activeSourceKind = activeSourceId ? sources.find((source) => source.id === activeSourceId)?.kind : undefined
     const activeSession = activeSourceId ? embySessionsBySourceId.get(activeSourceId) : undefined
 
+    function showRows(rows: MediaItem[]): void {
+      if (cancelled) return
+      setListedView(activeView)
+      setVisibleItems(rows)
+    }
+
     async function loadVisibleItems(): Promise<void> {
       if (activeSourceKind === 'Emby' && activeSession && activeLibraryViewId && !debouncedQuery.trim()) {
         try {
@@ -3376,7 +3461,7 @@ export default function LibraryApp(): JSX.Element {
             signal: abortController.signal
           })
           if (!cancelled) {
-            setVisibleItems(applyEmbyPlaylistMembership(
+            showRows(applyEmbyPlaylistMembership(
               activeSourceId,
               rows,
               embyPlaylistsBySourceId.get(activeSourceId) ?? []
@@ -3412,7 +3497,7 @@ export default function LibraryApp(): JSX.Element {
                 signal: abortController.signal
               })
           if (!cancelled) {
-            setVisibleItems(applyEmbyPlaylistMembership(
+            showRows(applyEmbyPlaylistMembership(
               activeSourceId,
               rows,
               embyPlaylistsBySourceId.get(activeSourceId) ?? []
@@ -3434,7 +3519,7 @@ export default function LibraryApp(): JSX.Element {
         filterKey: mediaFilter,
         libraryViewId: activeSourceKind === 'Emby' ? activeLibraryViewId : undefined
       })
-      if (!cancelled) setVisibleItems(rows)
+      showRows(rows)
     }
 
     void loadVisibleItems()
@@ -3466,9 +3551,9 @@ export default function LibraryApp(): JSX.Element {
     }
   }, [activeNav, allItems, continueItems, detailItemsById, isDetailOpen, selectedId, sources, visibleItems])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setListingPage(1)
-  }, [activeLibraryViewId, activeNav, activeView, debouncedQuery, mediaFilter, sortKey, sortOrder])
+  }, [activeLibraryViewId, activeNav, listedView, debouncedQuery, mediaFilter, sortKey, sortOrder])
 
   const listingPageCount = Math.max(1, Math.ceil(visibleItems.length / LIBRARY_LISTING_PAGE_SIZE))
   const effectiveListingPage = Math.min(listingPage, listingPageCount)
@@ -3502,11 +3587,15 @@ export default function LibraryApp(): JSX.Element {
         : activeNav === 'rating'
           ? [item.rating > 0 ? `${Math.floor(item.rating)}.0–${Math.floor(item.rating)}.9` : '暂无评分']
           : [item.year > 0 ? String(item.year) : '未知年份']
-      labels.forEach((label) => groups.set(label, [...(groups.get(label) ?? []), item]))
+      for (const label of labels) {
+        const group = groups.get(label)
+        if (group) group.push(item)
+        else groups.set(label, [item])
+      }
     })
     const rows = [...groups].map(([label, items]) => ({ label, items }))
     return activeNav === 'genre' || activeNav === 'playlist'
-      ? rows.sort((a, b) => a.label.localeCompare(b.label, 'zh-Hans-CN'))
+      ? rows.sort((a, b) => groupCollator.compare(a.label, b.label))
       : rows.sort((a, b) => (Number.parseFloat(b.label) || -1) - (Number.parseFloat(a.label) || -1))
   }, [activeNav, allMediaPlaylists, visibleItems])
 
@@ -3529,29 +3618,40 @@ export default function LibraryApp(): JSX.Element {
   )
   const activeSource = activeNav.startsWith('source:') ? sourceMap.get(activeNav.slice('source:'.length)) : undefined
   const editingSource = editingSourceId ? sourceMap.get(editingSourceId) : undefined
-  const editingFileServiceItems = editingSource && editingSource.kind !== 'Emby'
+  const managementCount = useMemo(() => allItems.reduce((count, item) =>
+    count + Number(item.availability === 'missing' || Boolean(item.versions?.length)), 0), [allItems])
+  const editingFileServiceItems = useMemo(() => editingSource && editingSource.kind !== 'Emby'
     ? allItems.filter((item) => item.sourceId === editingSource.id)
-    : []
+    : [], [editingSource, allItems])
   const editingFileServiceScanning = Boolean(editingSource && editingSource.kind !== 'Emby' && scanningLocalFolderSourceIds.has(editingSource.id))
   const editingFileServiceScanProgress = editingSource ? scanProgressBySourceId.get(editingSource.id) : undefined
   const editingFileSystemSource = sourceSetupMode === 'localFolder' && editingSource?.kind !== 'Emby'
     ? editingSource
     : undefined
-  const editingFileSystemItems = editingFileSystemSource
-    ? allItems.filter((item) => item.sourceId === editingFileSystemSource.id)
-    : []
+  const editingFileSystemItems = editingFileSystemSource ? editingFileServiceItems : []
   const editingFileSystemScanning = Boolean(editingFileSystemSource && scanningLocalFolderSourceIds.has(editingFileSystemSource.id))
   const isSourceSetup = sourceSetupMode !== 'hidden'
   const isActiveEmby = activeSource?.kind === 'Emby'
   const isActiveFileSystemScanning = Boolean(activeSource && activeSource.kind !== 'Emby' && scanningLocalFolderSourceIds.has(activeSource.id))
   const activeSourceScanProgress = activeSource ? scanProgressBySourceId.get(activeSource.id) : undefined
-  const selectedItem = isSourceSetup
+  const selectedContinueItem = continueItems.find((item) => item.id === selectedId &&
+    (activeSource ? item.sourceId === activeSource.id : !embySourceIds.has(item.sourceId)))
+  const selectedItem = isSourceSetup || !selectedId
     ? undefined
-    : visibleItems.find((item) => item.id === selectedId)
-      ?? continueItems.find((item) => item.id === selectedId && (!activeSource || item.sourceId === activeSource.id))
+    : (isActiveEmby ? selectedContinueItem : undefined)
+      ?? visibleItems.find((item) => item.id === selectedId)
+      ?? selectedContinueItem
       ?? allItems.find((item) => item.id === selectedId && (!activeSource || item.sourceId === activeSource.id))
       ?? detailItemsById.get(selectedId)
-  const selectedDetailItem = selectedItem ? detailItemsById.get(selectedItem.id) ?? selectedItem : undefined
+  const cachedItem = selectedItem && detailItemsById.get(selectedItem.id)
+  // Older library snapshots only acquire SeriesId after the episode detail request.
+  const resumeSeriesId = selectedItem && isContinueWatchingItem(selectedItem)
+    ? selectedItem.seriesId ?? (cachedItem?.sourceId === selectedItem.sourceId ? cachedItem.seriesId : undefined)
+    : undefined
+  const detailId = resumeSeriesId ?? selectedItem?.id
+  const cachedDetail = detailId ? detailItemsById.get(detailId) : undefined
+  const selectedDetailItem = cachedDetail && cachedDetail.sourceId === selectedItem?.sourceId ? cachedDetail : selectedItem
+  const resumeEpisode = resumeSeriesId && selectedDetailItem?.type === 'series' ? selectedItem : undefined
   useEffect(() => {
     if (!isDetailOpen || !selectedDetailItem || selectedDetailItem.streamSpecs?.length) return
     const source = sourceMap.get(selectedDetailItem.sourceId)
@@ -3637,22 +3737,28 @@ export default function LibraryApp(): JSX.Element {
       ?? visibleItems.find((item) => item.id === metadataEditorItem.id)
       ?? metadataEditorItem
     : undefined
-  const selectedDetailLoaded = Boolean(selectedItem && loadedDetailIds.has(selectedItem.id))
+  const selectedDetailLoaded = Boolean(detailId && cachedDetail && selectedDetailItem === cachedDetail && loadedDetailIds.has(detailId))
   const sourceScopedContinueItems = activeSource
     ? continueItems.filter((item) => item.sourceId === activeSource.id)
     : continueItems.filter((item) => !embySourceIds.has(item.sourceId))
   const scopedContinueItems = activeLibraryViewId && sourceScopedContinueItems.some((item) => item.libraryViewId)
     ? sourceScopedContinueItems.filter((item) => item.libraryViewId === activeLibraryViewId)
     : sourceScopedContinueItems
-  const scopedHomeSections = activeSource
+  const scopedHomeSections = useMemo(() => activeSource
     ? homeSections.filter((section) => section.sourceId === activeSource.id)
-    : homeSections
-  const libraryViewCards = scopedHomeSections.flatMap((section) => section.cards).filter((card) => card.kind === 'view')
-  const activeLibraryCard = libraryViewCards.find((card) => extractedHomeCardViewId(card) === activeLibraryViewId)
+    : homeSections, [activeSource, homeSections])
+  const activeLibraryTitle = useMemo(() => {
+    if (!activeLibraryViewId) return
+    for (const section of scopedHomeSections) {
+      const view = section.cards.find((card) => card.kind === 'view' && extractedHomeCardViewId(card) === activeLibraryViewId)
+      if (view) return view.title
+    }
+    return scopedHomeSections.find((section) => section.libraryViewId === activeLibraryViewId)?.title
+  }, [scopedHomeSections, activeLibraryViewId])
   const showHomeSections = Boolean(
     isActiveEmby
     && !activeLibraryViewId
-    && activeView === 'home'
+    && listedView === 'home'
     && !query.trim()
     && mediaFilter === 'all'
     && sortKey === 'recent'
@@ -3660,12 +3766,13 @@ export default function LibraryApp(): JSX.Element {
     && scopedHomeSections.length
   )
   const showDetailPanel = Boolean(!isSourceSetup && selectedItem && isDetailOpen)
+  const highlightedItemId = showDetailPanel ? selectedItem?.id ?? '' : ''
   const useMainOnlyLayout = Boolean(isSourceSetup || !showDetailPanel)
   const isInsideEmbyLibraryView = Boolean(isActiveEmby && activeLibraryViewId)
   const showLibraryViewTabs = !isInsideEmbyLibraryView
   const showContinueSection = Boolean(!isInsideEmbyLibraryView && (!isActiveEmby || mediaFilter === 'all'))
   const showSortControl = Boolean(activeLibraryViewId || (!isActiveEmby && activeView !== 'home'))
-  const listingBaseTitle = activeLibraryCard?.title ?? (activeSource ? `${activeSource.name} ${language === 'zh' ? '主页' : 'Home'}` : navLabel(activeNav, sourceMap, language))
+  const listingBaseTitle = activeLibraryTitle ?? (activeSource ? `${activeSource.name} ${language === 'zh' ? '主页' : 'Home'}` : navLabel(activeNav, sourceMap, language))
   const listingTitle = mediaFilter === 'all'
     ? listingBaseTitle
     : `${listingBaseTitle} · ${mediaFilter === 'inProgress' ? '继续观看' : '筛选'}`
@@ -3699,7 +3806,7 @@ export default function LibraryApp(): JSX.Element {
       : sourceSetupMode === 'webdav'
       ? editingSource ? `${language === 'zh' ? '文件系统' : 'File system'} · ${editingSource.location}` : `${language === 'zh' ? '媒体源' : 'Media source'} · WebDAV`
       : activeSource
-        ? activeLibraryCard
+        ? activeLibraryTitle
           ? `${sourceKindLabel(activeSource.kind)} · ${activeSource.name}`
           : `${sourceKindLabel(activeSource.kind)} · ${activeSource.location}`
         : `${language === 'zh' ? '独立管理器' : 'Library manager'} · ${navLabel(activeNav, sourceMap, language)}`
@@ -3708,24 +3815,16 @@ export default function LibraryApp(): JSX.Element {
     : sourceSetupMode === 'select'
     ? language === 'zh' ? '添加媒体源' : 'Add media source'
     : sourceSetupMode === 'emby'
-      ? language === 'zh' ? '添加 Emby 源' : 'Add Emby source'
+      ? editingSource?.name ?? (language === 'zh' ? '添加 Emby 源' : 'Add Emby source')
       : sourceSetupMode === 'localFolder'
       ? editingFileSystemSource?.name ?? (language === 'zh' ? '添加本地文件夹' : 'Add local folder')
       : sourceSetupMode === 'smb'
       ? editingSource?.name ?? (language === 'zh' ? '添加 SMB' : 'Add SMB')
       : sourceSetupMode === 'webdav'
       ? editingSource?.name ?? (language === 'zh' ? '添加 WebDAV' : 'Add WebDAV')
-      : activeLibraryCard?.title ?? activeSource?.name ?? (language === 'zh' ? '媒体库' : 'Library')
+      : activeLibraryTitle ?? activeSource?.name ?? (language === 'zh' ? '媒体库' : 'Library')
 
-  const fallbackSource: LibrarySource = {
-    id: 'unknown',
-    name: '未归档',
-    kind: 'Local',
-    status: 'draft',
-    itemCount: 0,
-    location: ''
-  }
-  const sourceFor = (sourceId: string): LibrarySource => sourceMap.get(sourceId) ?? fallbackSource
+  const sourceFor = useCallback((sourceId: string): LibrarySource => sourceMap.get(sourceId) ?? fallbackSource, [sourceMap])
 
   useEffect(() => {
     if (!selectedItem || !isDetailOpen || selectedDetailLoaded) return undefined
@@ -3733,7 +3832,7 @@ export default function LibraryApp(): JSX.Element {
     const session = embySessionsBySourceId.get(selectedItem.sourceId)
     if (source?.kind !== 'Emby' || !session) return undefined
 
-    const detailItem = selectedItem
+    const detailItem = resumeSeriesId ? { id: resumeSeriesId, libraryViewId: selectedItem.libraryViewId } : selectedItem
     const detailSession = session
     const abortController = new AbortController()
     let cancelled = false
@@ -3765,7 +3864,7 @@ export default function LibraryApp(): JSX.Element {
       cancelled = true
       abortController.abort()
     }
-  }, [embySessionsBySourceId, isDetailOpen, selectedDetailLoaded, selectedItem, sourceMap])
+  }, [embySessionsBySourceId, isDetailOpen, resumeSeriesId, selectedDetailLoaded, selectedItem, sourceMap])
 
   useEffect(() => {
     if (!activeSource || activeSource.kind !== 'Emby') return undefined
@@ -4722,8 +4821,9 @@ export default function LibraryApp(): JSX.Element {
     item: MediaItem,
     audioTrackIndex = -2,
     subtitleTrackIndex = -2,
-    requestedStartPositionRatio = item.progress
-  ): Promise<void> {
+    requestedStartPositionRatio = item.progress,
+    parent = selectedDetailItem ?? item
+  ): Promise<boolean> {
     const source = sourceFor(item.sourceId)
     const startPositionRatio = Number.isFinite(requestedStartPositionRatio)
       ? Math.max(0, Math.min(0.99, requestedStartPositionRatio))
@@ -4745,7 +4845,7 @@ export default function LibraryApp(): JSX.Element {
       if (!playablePath) {
         setPlayIntent('本地媒体缺少文件路径。')
         debugLibraryPlayback(`play local blocked missing path id=${item.id}`)
-        return
+        return false
       }
       // The library lives in its own window now; ask the host to open the
       // standalone player window (or switch its current media). The library
@@ -4761,6 +4861,7 @@ export default function LibraryApp(): JSX.Element {
             password: credentials?.password ?? ''
           })
         }
+        queueRef.current = createPlaybackQueue(parent, localPlayableItem, playablePath)
         postNativeCommand({
           type: 'command',
           command: 'requestPlayback',
@@ -4772,14 +4873,14 @@ export default function LibraryApp(): JSX.Element {
         debugLibraryPlayback(`play local requestPlayback posted id=${localPlayableItem.id} path=${localPlayableItem.path ?? ''} startRatio=${startPositionRatio.toFixed(6)}`)
       }, 0)
       setPlayIntent(`Opening ${localPlayableItem.title}`)
-      return
+      return true
     }
 
     const embySession = embySessionsBySourceId.get(item.sourceId)
     if (!embySession) {
       setPlayIntent('Emby session is not ready. Reconnect this source first.')
       debugLibraryPlayback(`play blocked missing emby session id=${item.id}`)
-      return
+      return false
     }
 
     setResolvingPlayItemId(item.id)
@@ -4794,6 +4895,7 @@ export default function LibraryApp(): JSX.Element {
       const report = savePendingEmbyPlaybackReport(embySession, target)
       debugLibraryPlayback(`play emby report pending targetId=${target.itemId} reportId=${report?.id ?? 'none'}`)
       window.setTimeout(() => {
+        queueRef.current = createPlaybackQueue(parent, item, target.url, target.itemId)
         notifyPendingEmbyPlaybackReport(report?.id)
         postNativeCommand({
           type: 'command',
@@ -4806,10 +4908,12 @@ export default function LibraryApp(): JSX.Element {
         debugLibraryPlayback(`play requestPlayback posted targetId=${target.itemId} startRatio=${startPositionRatio.toFixed(6)}`)
       }, 0)
       setPlayIntent(`Opening ${target.title}`)
+      return true
     } catch (error) {
       const message = errorText(error)
       setPlayIntent(message)
       debugLibraryPlayback(`play resolve failed id=${item.id} error=${message}`)
+      return false
     } finally {
       setResolvingPlayItemId((current) => current === item.id ? '' : current)
     }
@@ -5347,11 +5451,11 @@ export default function LibraryApp(): JSX.Element {
     setPlayIntent('')
   }
 
-  function selectMediaItem(itemId: string): void {
+  const selectMediaItem = useCallback((itemId: string): void => {
     setSelectedId(itemId)
     setIsDetailOpen(true)
     setPlayIntent('')
-  }
+  }, [])
 
   function selectRelatedMediaItem(item: MediaItem): void {
     setDetailItemsById((current) => {
@@ -5386,7 +5490,11 @@ export default function LibraryApp(): JSX.Element {
     setPlayIntent('')
   }
 
-  function openLibraryView(viewId: string): void {
+  const openLibraryView = useCallback((viewId: string): void => {
+    if (!viewId) return
+    // Keep unrelated home results out of the grid while Emby loads the full view.
+    setVisibleItems((rows) => filterByLibraryView(rows, scopedHomeSections, viewId))
+    libraryMainRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
     setActiveLibraryViewId(viewId)
     setActiveView('home')
     setMediaFilter('all')
@@ -5394,10 +5502,11 @@ export default function LibraryApp(): JSX.Element {
     setSortOrder('descending')
     setPersonSearch(undefined)
     setQuery('')
+    setDebouncedQuery('')
     setSelectedId('')
     setIsDetailOpen(false)
     setPlayIntent('')
-  }
+  }, [scopedHomeSections])
 
   function openContinueListing(): void {
     setActiveView('home')
@@ -5411,7 +5520,7 @@ export default function LibraryApp(): JSX.Element {
     setPlayIntent('')
   }
 
-  function resetCurrentListing(): void {
+  const resetCurrentListing = useCallback((): void => {
     if (activeLibraryViewId) {
       setActiveLibraryViewId('')
     }
@@ -5425,23 +5534,24 @@ export default function LibraryApp(): JSX.Element {
     setSelectedId('')
     setIsDetailOpen(false)
     setPlayIntent('')
-  }
+  }, [activeLibraryViewId])
 
   function changeActiveView(view: LibraryView): void {
+    if (view === activeView) return
     setActiveView(view)
     setSelectedId('')
     setIsDetailOpen(false)
     setPlayIntent('')
   }
 
-  function changeListingPage(page: number): void {
+  const changeListingPage = useCallback((page: number): void => {
     const nextPage = Math.max(1, Math.min(page, listingPageCount))
     if (nextPage === effectiveListingPage) return
     setListingPage(nextPage)
     window.requestAnimationFrame(() => {
       listingSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
     })
-  }
+  }, [listingPageCount, effectiveListingPage])
 
   function changeSortKey(sort: SortKey): void {
     if (sort === sortKey) {
@@ -5635,8 +5745,8 @@ export default function LibraryApp(): JSX.Element {
         <div className="library-brand">
           <img src="./app-icon.png" alt="" aria-hidden="true" draggable={false} />
           <div>
-            <strong>Anvil Library</strong>
-            <span>Media Manager</span>
+            <strong>Anvil Player</strong>
+            <span>{language === 'zh' ? '媒体库' : 'Library'}</span>
           </div>
         </div>
 
@@ -5700,17 +5810,26 @@ export default function LibraryApp(): JSX.Element {
           </button>
           <button className="library-back-button" type="button" onClick={() => { postNativeCommand({ type: 'command', command: 'focusPlayer' }) }}>
           <Play size={15} />
-          <span>{language === 'zh' ? '播放器模块' : 'Player'}</span>
+          <span>{language === 'zh' ? '打开播放器' : 'Open player'}</span>
           </button>
         </div>
       </aside>
 
-      <main className="library-main" data-scroll-fade>
+      <m.main ref={libraryMainRef} className="library-main" layoutScroll data-scroll-fade>
         <section className={`library-toolbar ${!isSourceSetup && !isActiveEmby ? 'has-management-tools' : ''}`}>
-          <div className="library-title-block">
-            <span>{pageEyebrow}</span>
-            <h1>{pageTitle}</h1>
-          </div>
+          <AnimatePresence mode="wait" initial={false}>
+            <m.div {...reveal} key={`${activeNav}:${pageTitle}`} className="library-title-block">
+              <span title={pageEyebrow}>{pageEyebrow}</span>
+              <h1 title={pageTitle}>{pageTitle}</h1>
+            </m.div>
+          </AnimatePresence>
+          {isSourceSetup && sourceSetupMode !== 'settings' && sourceSetupMode !== 'select' && (
+            <m.button {...reveal} className="library-secondary-action library-source-back" type="button"
+              onClick={sourceSetupMode === 'emby' ? closeEmbySetup : closeLocalFolderSetup}>
+              <ArrowLeft size={15} />
+              <span>{language === 'zh' ? '返回' : 'Back'}</span>
+            </m.button>
+          )}
           {!isSourceSetup ? (
             <>
               <div className="library-toolbar-primary-actions">
@@ -5743,11 +5862,18 @@ export default function LibraryApp(): JSX.Element {
               {!isActiveEmby ? (
                 <div className="library-toolbar-secondary-actions">
                   <div className={`library-toolbar-popover-anchor ${mediaManagementOpen ? 'is-open' : ''}`}>
-                    <button className="library-task-button" type="button" aria-expanded={mediaManagementOpen} onClick={() => { setMediaManagementOpen((open) => !open); setTaskCenterOpen(false) }}>
+                    <button
+                      className="library-task-button"
+                      type="button"
+                      aria-label={language === 'zh' ? '媒体管理' : 'Manage'}
+                      aria-expanded={mediaManagementOpen}
+                      onClick={() => { setMediaManagementOpen((open) => !open); setTaskCenterOpen(false) }}
+                    >
                       <Database size={16} />
                       <span>{language === 'zh' ? '媒体管理' : 'Manage'}</span>
-                      {allItems.filter((item) => item.availability === 'missing' || (item.versions?.length ?? 0) > 0).length ? <b>{allItems.filter((item) => item.availability === 'missing' || (item.versions?.length ?? 0) > 0).length}</b> : null}
+                      {managementCount > 0 ? <b>{managementCount}</b> : null}
                     </button>
+                    <AnimatePresence>
                     {mediaManagementOpen ? (
                       <MediaManagementDialog
                         language={language}
@@ -5759,15 +5885,22 @@ export default function LibraryApp(): JSX.Element {
                         onRemoveMissing={(item) => { void removeMissingMediaItem(item) }}
                       />
                     ) : null}
+                    </AnimatePresence>
                   </div>
                   <div className={`library-toolbar-popover-anchor ${taskCenterOpen ? 'is-open' : ''}`}>
-                    <button className={`library-task-button ${backgroundTasks.some((task) => task.status === 'running' || task.status === 'paused') ? 'is-active' : ''}`} type="button" aria-expanded={taskCenterOpen} onClick={() => { setTaskCenterOpen((open) => !open); setMediaManagementOpen(false) }}>
+                    <button
+                      className={`library-task-button ${backgroundTasks.some((task) => task.status === 'running' || task.status === 'paused') ? 'is-active' : ''}`}
+                      type="button"
+                      aria-label={language === 'zh' ? '后台任务' : 'Tasks'}
+                      aria-expanded={taskCenterOpen}
+                      onClick={() => { setTaskCenterOpen((open) => !open); setMediaManagementOpen(false) }}
+                    >
                       <Activity size={16} />
                       <span>{language === 'zh' ? '后台任务' : 'Tasks'}</span>
                       {backgroundTasks.filter((task) => task.status === 'running' || task.status === 'paused').length ? <b>{backgroundTasks.filter((task) => task.status === 'running' || task.status === 'paused').length}</b> : null}
                     </button>
-                    <TaskCenter
-                      open={taskCenterOpen}
+                    <AnimatePresence>
+                    {taskCenterOpen && <TaskCenter
                       language={language}
                       tasks={backgroundTasks}
                       onClose={() => setTaskCenterOpen(false)}
@@ -5776,7 +5909,8 @@ export default function LibraryApp(): JSX.Element {
                       onRetry={retryTask}
                       onCancel={cancelTask}
                       onClearFinished={() => setBackgroundTasks((current) => current.filter((task) => !['completed', 'failed', 'cancelled'].includes(task.status)))}
-                    />
+                    />}
+                    </AnimatePresence>
                   </div>
                 </div>
               ) : null}
@@ -5784,8 +5918,9 @@ export default function LibraryApp(): JSX.Element {
           ) : null}
         </section>
 
+        <AnimatePresence>
         {!isSourceSetup && activeSourceScanProgress ? (
-          <section className={`library-scan-status ${activeSourceScanProgress.active ? 'is-active' : ''}`}>
+          <m.section {...reveal} className={`library-scan-status ${activeSourceScanProgress.active ? 'is-active' : ''}`}>
             <span className="library-scan-status-icon">
               {sourceIcon(activeSourceScanProgress.kind, 18)}
             </span>
@@ -5793,9 +5928,12 @@ export default function LibraryApp(): JSX.Element {
               <strong>{activeSourceScanProgress.active ? '正在扫描媒体源' : '媒体源扫描完成'}</strong>
               <p>{scanProgressSummary(activeSourceScanProgress, activeSource?.itemCount ?? 0)}</p>
             </div>
-          </section>
+          </m.section>
         ) : null}
+        </AnimatePresence>
 
+        <AnimatePresence mode="wait" initial={false}>
+        <m.div className="library-scene" {...reveal} key={`${sourceSetupMode}:${activeNav}:${activeLibraryViewId}`}>
         {sourceSetupMode === 'settings' ? (
           <LibrarySettingsPage
             language={language}
@@ -5830,6 +5968,7 @@ export default function LibraryApp(): JSX.Element {
           />
         ) : sourceSetupMode === 'select' ? (
           <SourceManager
+            language={language}
             onSelectEmby={openEmbySetup}
             onSelectLocalFolder={openLocalFolderSetup}
             onSelectSmb={() => openSmbSetup()}
@@ -5837,17 +5976,6 @@ export default function LibraryApp(): JSX.Element {
           />
         ) : sourceSetupMode === 'emby' ? (
           <section className="library-source-setup">
-            <div className="library-source-setup-heading">
-              <div>
-                <span>Emby</span>
-                <h2>连接服务器</h2>
-              </div>
-              <button className="library-secondary-action" type="button" onClick={closeEmbySetup}>
-                <ArrowLeft size={15} />
-                <span>返回</span>
-              </button>
-            </div>
-
             <section className="library-source-editor">
               <div className="library-source-fields">
                 <label>
@@ -5940,17 +6068,6 @@ export default function LibraryApp(): JSX.Element {
           </section>
         ) : sourceSetupMode === 'smb' ? (
           <section className="library-source-setup">
-            <div className="library-source-setup-heading">
-              <div>
-                <span>文件系统 · SMB</span>
-                <h2>{editingSource?.kind === 'SMB' ? editingSource.name : '添加 SMB'}</h2>
-              </div>
-              <button className="library-secondary-action" type="button" onClick={closeLocalFolderSetup}>
-                <ArrowLeft size={15} />
-                <span>返回</span>
-              </button>
-            </div>
-
             <section className="library-source-editor">
               <div className="library-source-fields">
                 <label>
@@ -6056,17 +6173,6 @@ export default function LibraryApp(): JSX.Element {
           </section>
         ) : sourceSetupMode === 'webdav' ? (
           <section className="library-source-setup">
-            <div className="library-source-setup-heading">
-              <div>
-                <span>文件系统 · WebDAV</span>
-                <h2>{editingSource?.kind === 'WebDAV' ? editingSource.name : '添加 WebDAV'}</h2>
-              </div>
-              <button className="library-secondary-action" type="button" onClick={closeLocalFolderSetup}>
-                <ArrowLeft size={15} />
-                <span>返回</span>
-              </button>
-            </div>
-
             <section className="library-source-editor">
               <div className="library-source-fields">
                 <label>
@@ -6172,17 +6278,6 @@ export default function LibraryApp(): JSX.Element {
           </section>
         ) : sourceSetupMode === 'localFolder' ? (
           <section className="library-source-setup">
-            <div className="library-source-setup-heading">
-              <div>
-                <span>文件系统</span>
-                <h2>{editingFileSystemSource ? editingFileSystemSource.name : '添加本地文件夹'}</h2>
-              </div>
-              <button className="library-secondary-action" type="button" onClick={closeLocalFolderSetup}>
-                <ArrowLeft size={15} />
-                <span>返回</span>
-              </button>
-            </div>
-
             <section className="library-source-editor">
               <div className="library-local-folder-panel">
                 <span className="library-local-folder-icon">
@@ -6258,10 +6353,13 @@ export default function LibraryApp(): JSX.Element {
           <>
             {showLibraryViewTabs ? (
             <section className="library-view-tabs" aria-label={language === 'zh' ? '媒体类型' : 'Media type'}>
+              <span className="library-view-indicator" aria-hidden="true"
+                style={{ '--view-index': viewTabs.findIndex((tab) => tab.key === activeView) } as CSSProperties} />
               {viewTabs.map((tab) => (
                 <button
                   key={tab.key}
                   className={activeView === tab.key ? 'is-selected' : ''}
+                  aria-pressed={activeView === tab.key}
                   type="button"
                   onClick={() => changeActiveView(tab.key)}
                 >
@@ -6286,7 +6384,7 @@ export default function LibraryApp(): JSX.Element {
                     <LibraryContinueCard
                       key={item.id}
                       item={item}
-                      selected={selectedItem?.id === item.id}
+                      selected={highlightedItemId === item.id}
                       onSelect={selectMediaItem}
                     />
                   ))}
@@ -6297,49 +6395,53 @@ export default function LibraryApp(): JSX.Element {
             </section>
             ) : null}
 
-            {showHomeSections ? (
-              <LibraryHomeView
-                sections={scopedHomeSections}
-                selectedId={selectedItem?.id ?? ''}
-                selectedViewId={activeLibraryViewId}
-                language={language}
-                onSelectItem={selectMediaItem}
-                onSelectView={openLibraryView}
-              />
-            ) : (
-            <>
-            <LibraryList
-              title={listingTitle}
-              language={language}
-              items={visibleItems}
-              pagedItems={pagedVisibleItems}
-              groups={classificationGroups}
-              selectedId={selectedItem?.id ?? ''}
-              page={effectiveListingPage}
-              pageCount={listingPageCount}
-              rangeStart={listingRangeStart}
-              rangeEnd={listingRangeEnd}
-              emptyCaption={activeSourceScanProgress
-                ? scanProgressSummary(activeSourceScanProgress, activeSource?.itemCount ?? 0)
-                : isActiveFileSystemScanning
-                  ? (language === 'zh' ? '正在后台扫描媒体文件，完成后会自动出现。' : 'Scanning media files in the background.')
-                  : (language === 'zh' ? '当前没有来自真实媒体源的条目。' : 'There are no items from the selected source.')}
-              sectionRef={listingSectionRef}
-              sourceFor={sourceFor}
-              onSelect={selectMediaItem}
-              onReset={resetCurrentListing}
-              onPageChange={changeListingPage}
-            />
-            </>
-            )}
+            <div ref={listingSectionRef} className="library-results" aria-busy={listedView !== activeView}>
+              {showHomeSections ? (
+                <LibraryHomeView
+                  sections={scopedHomeSections}
+                  selectedId={highlightedItemId}
+                  selectedViewId={activeLibraryViewId}
+                  language={language}
+                  onSelectItem={selectMediaItem}
+                  onSelectView={openLibraryView}
+                />
+              ) : (
+                <LibraryList
+                  sharePosters={isActiveEmby && !activeLibraryViewId && scopedHomeSections.length > 0}
+                  title={listingTitle}
+                  language={language}
+                  itemCount={visibleItems.length}
+                  pagedItems={pagedVisibleItems}
+                  groups={classificationGroups}
+                  selectedId={highlightedItemId}
+                  page={effectiveListingPage}
+                  pageCount={listingPageCount}
+                  rangeStart={listingRangeStart}
+                  rangeEnd={listingRangeEnd}
+                  emptyCaption={activeSourceScanProgress
+                    ? scanProgressSummary(activeSourceScanProgress, activeSource?.itemCount ?? 0)
+                    : isActiveFileSystemScanning
+                      ? (language === 'zh' ? '正在后台扫描媒体文件，完成后会自动出现。' : 'Scanning media files in the background.')
+                      : (language === 'zh' ? '当前没有来自真实媒体源的条目。' : 'There are no items from the selected source.')}
+                  sourceFor={sourceFor}
+                  onSelect={selectMediaItem}
+                  onReset={resetCurrentListing}
+                  onPageChange={changeListingPage}
+                />
+              )}
+            </div>
           </>
         )}
-      </main>
+        </m.div>
+        </AnimatePresence>
+      </m.main>
 
+      <AnimatePresence mode="wait">
       {showDetailPanel && selectedDetailItem ? (
         <DetailPanelContent
-          key={`${selectedDetailItem.id}:${trailerSettings.source}`}
+          key={`${selectedDetailItem.id}:${resumeEpisode?.id ?? ''}:${trailerSettings.source}`}
           item={selectedDetailItem}
+          resumeEpisode={resumeEpisode}
           source={sourceFor(selectedDetailItem.sourceId)}
           language={language}
           trailerSource={trailerSettings.source}
@@ -6374,19 +6476,19 @@ export default function LibraryApp(): JSX.Element {
           onEditMetadata={openMetadataEditor}
           onClearMetadata={setMetadataDeleteItem}
         />
-      ) : !useMainOnlyLayout && !isSourceSetup ? (
-        <EmptyDetail />
       ) : null}
+      </AnimatePresence>
 
+      <AnimatePresence>
       {libraryConfirmation ? (
-        <div
+        <m.div {...fade} key="confirmation"
           className="library-playlist-dialog-backdrop"
           role="presentation"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) resolveLibraryConfirmation(false)
           }}
         >
-          <section
+          <m.section {...reveal}
             className="library-playlist-dialog library-confirm-dialog"
             role="alertdialog"
             aria-modal="true"
@@ -6415,15 +6517,15 @@ export default function LibraryApp(): JSX.Element {
                 {libraryConfirmation.confirmLabel}
               </button>
             </div>
-          </section>
-        </div>
+          </m.section>
+        </m.div>
       ) : null}
 
       {newPlaylistItem ? (
-        <div className="library-playlist-dialog-backdrop" role="presentation" onMouseDown={(event) => {
+        <m.div {...fade} key="playlist" className="library-playlist-dialog-backdrop" role="presentation" onMouseDown={(event) => {
           if (event.target === event.currentTarget) setNewPlaylistItem(undefined)
         }}>
-          <form className="library-playlist-dialog" onSubmit={(event) => { event.preventDefault(); void confirmCreatePlaylist() }}>
+          <m.form {...reveal} className="library-playlist-dialog" onSubmit={(event) => { event.preventDefault(); void confirmCreatePlaylist() }}>
             <div className="library-playlist-dialog-icon"><ListPlus size={19} /></div>
             <div className="library-playlist-dialog-copy">
               <h2>{language === 'zh' ? '新建片单' : 'New playlist'}</h2>
@@ -6437,12 +6539,13 @@ export default function LibraryApp(): JSX.Element {
               <button type="button" disabled={isPlaylistMutationPending} onClick={() => setNewPlaylistItem(undefined)}>{language === 'zh' ? '取消' : 'Cancel'}</button>
               <button className="is-primary" type="submit" disabled={!newPlaylistName.trim() || isPlaylistMutationPending}>{isPlaylistMutationPending ? (language === 'zh' ? '同步中…' : 'Syncing…') : (language === 'zh' ? '创建' : 'Create')}</button>
             </div>
-          </form>
-        </div>
+          </m.form>
+        </m.div>
       ) : null}
 
       {activeMetadataEditorItem ? (
         <MetadataEditorDialog
+          key="editor"
           item={activeMetadataEditorItem}
           saving={isSavingManualMetadata}
           onClose={closeMetadataEditor}
@@ -6452,6 +6555,7 @@ export default function LibraryApp(): JSX.Element {
 
       {metadataMatchItem ? (
         <MetadataMatchDialog
+          key="match"
           item={metadataMatchItem}
           language={language}
           candidates={metadataCandidates}
@@ -6465,6 +6569,7 @@ export default function LibraryApp(): JSX.Element {
 
       {metadataDeleteItem ? (
         <MetadataDeleteDialog
+          key="delete"
           item={metadataDeleteItem}
           language={language}
           onClose={() => setMetadataDeleteItem(undefined)}
@@ -6481,6 +6586,7 @@ export default function LibraryApp(): JSX.Element {
         />
       ) : null}
 
+      </AnimatePresence>
       </div>
     </div>
   )

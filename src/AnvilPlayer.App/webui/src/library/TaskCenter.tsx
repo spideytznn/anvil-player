@@ -1,4 +1,6 @@
 import { CheckCircle2, CircleAlert, Pause, Play, RotateCcw, X, XCircle } from 'lucide-react'
+import { AnimatePresence, m } from 'motion/react'
+import { fade, reveal } from '../motion'
 import type { UiLanguage } from '../uiSettings'
 
 export type BackgroundTaskKind = 'scan' | 'probe' | 'metadata' | 'artwork'
@@ -18,7 +20,6 @@ export interface BackgroundTask {
 }
 
 interface TaskCenterProps {
-  open: boolean
   language: UiLanguage
   tasks: BackgroundTask[]
   onClose: () => void
@@ -43,11 +44,10 @@ function taskRate(task: BackgroundTask, zh: boolean): string {
 }
 
 export function TaskCenter(props: TaskCenterProps): JSX.Element | null {
-  if (!props.open) return null
   const zh = props.language === 'zh'
   const activeCount = props.tasks.filter((task) => task.status === 'running' || task.status === 'queued' || task.status === 'paused').length
   return (
-    <aside className="library-task-center" aria-label={zh ? '后台任务中心' : 'Background tasks'}>
+    <m.aside {...fade} className="library-task-center" aria-label={zh ? '后台任务中心' : 'Background tasks'}>
       <header>
         <div>
           <span>{zh ? '后台任务' : 'Background tasks'}</span>
@@ -56,11 +56,12 @@ export function TaskCenter(props: TaskCenterProps): JSX.Element | null {
         <button type="button" aria-label={zh ? '关闭' : 'Close'} onClick={props.onClose}><X size={17} /></button>
       </header>
       <div className="library-task-list" data-scroll-fade>
+        <AnimatePresence>
         {props.tasks.map((task) => {
           const progress = taskProgress(task)
           const finished = task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled'
           return (
-            <article className={`library-task-card is-${task.status}`} key={task.id}>
+            <m.article {...reveal} className={`library-task-card is-${task.status}`} key={task.id}>
               <div className="library-task-card-heading">
                 {task.status === 'completed' ? <CheckCircle2 size={16} /> : task.status === 'failed' ? <CircleAlert size={16} /> : task.status === 'cancelled' ? <XCircle size={16} /> : <span className="library-task-spinner" />}
                 <div><strong>{task.title}</strong><small>{task.detail}</small></div>
@@ -76,14 +77,15 @@ export function TaskCenter(props: TaskCenterProps): JSX.Element | null {
                   {!finished ? <button type="button" title={zh ? '取消' : 'Cancel'} onClick={() => props.onCancel(task)}><X size={14} /></button> : null}
                 </div>
               </div>
-            </article>
+            </m.article>
           )
         })}
-        {!props.tasks.length ? <div className="library-task-empty">{zh ? '扫描、媒体探测、刮削和图片下载会显示在这里。' : 'Scans, media probes, metadata and artwork downloads appear here.'}</div> : null}
+        </AnimatePresence>
+        {!props.tasks.length ? <m.div {...fade} className="library-task-empty">{zh ? '扫描、媒体探测、刮削和图片下载会显示在这里。' : 'Scans, media probes, metadata and artwork downloads appear here.'}</m.div> : null}
       </div>
       {props.tasks.some((task) => ['completed', 'failed', 'cancelled'].includes(task.status)) ? (
         <button className="library-task-clear" type="button" onClick={props.onClearFinished}>{zh ? '清除已结束任务' : 'Clear finished tasks'}</button>
       ) : null}
-    </aside>
+    </m.aside>
   )
 }

@@ -2,7 +2,9 @@
 
 #include "AnvilPlayer/App/frame_interpolation_policy.h"
 #include "AnvilPlayer/App/playback_timing_math.h"
-#include "AnvilPlayer/App/software_yuv_upload_layout.h"
+#include "AnvilPlayer/App/yuv_sampling.h"
+#include "AnvilPlayer/App/software_yuv_frame.h"
+#include "AnvilPlayer/App/subtitle_band.h"
 #include "AnvilPlayer/App/string_util.h"
 
 #include <gdiplus.h>
@@ -549,12 +551,7 @@ void D3D12VideoRenderer::ConfigureColorPipeline(
         if (detectedPeakNits > 0) {
             normalizedDisplay.reportedPeakBrightnessNits = detectedPeakNits;
         }
-        const bool interpolationPresentationChanged =
-            InterpolationPresentationConfigChanged(
-                videoSettings_, displayCapabilities_, mediaColor_,
-                settings, normalizedDisplay, mediaColor);
-        videoSettings_ = settings;
-        displayCapabilities_ = std::move(normalizedDisplay);
+        pendingColor_.emplace(ColorConfiguration{settings, std::move(normalizedDisplay), mediaColor});
         const int configuredPeakNits =
             SanitizeDisplayPeakNits(settings.displayPeakBrightnessNits);
         effectiveDisplayPeakNits_.store(
@@ -562,17 +559,28 @@ void D3D12VideoRenderer::ConfigureColorPipeline(
                 ? configuredPeakNits
                 : (detectedPeakNits > 0 ? detectedPeakNits : 1000),
             std::memory_order_release);
-        mediaColor_ = mediaColor;
         interpolationRequested_.store(settings.frameInterpolationEnabled,
                                       std::memory_order_release);
         pendingMlInitialization_ = pendingMlInitialization_ ||
             (settings.frameInterpolationEnabled &&
              !mlInitializationStarted_.load(std::memory_order_acquire));
-        pendingInterpolationReset_ = pendingInterpolationReset_ ||
-            interpolationPresentationChanged;
         pendingPresent_ = true;
     }
     commandCv_.notify_one();
+}
+
+// The window thread publishes a complete request. Only the render thread
+// touches active settings, including the swap chain's measured capabilities.
+bool D3D12VideoRenderer::ApplyPendingColorLocked() {
+    if (!pendingColor_) return false;
+    const bool reset = InterpolationPresentationConfigChanged(
+        videoSettings_, displayCapabilities_, mediaColor_,
+        pendingColor_->settings, pendingColor_->display, pendingColor_->mediaColor);
+    videoSettings_ = std::move(pendingColor_->settings);
+    displayCapabilities_ = std::move(pendingColor_->display);
+    mediaColor_ = std::move(pendingColor_->mediaColor);
+    pendingColor_.reset();
+    return reset;
 }
 
 void D3D12VideoRenderer::ConfigureSubtitleSettings(
@@ -590,34 +598,40 @@ void D3D12VideoRenderer::ConfigureUiOverlay(
     const bool requestImmediatePresent) {
     {
         std::scoped_lock lock(commandMutex_);
+        overlaySlots_[0].opacity = overlay ? overlay->opacity : 0.0f;
         overlaySlots_[0].bitmap = std::move(overlay);
         pendingPresent_ = pendingPresent_ || requestImmediatePresent;
     }
     commandCv_.notify_one();
 }
 
+void D3D12VideoRenderer::SetUiOverlayOpacity(const float opacity) {
+    {
+        std::scoped_lock lock(commandMutex_);
+        overlaySlots_[0].opacity = std::clamp(opacity, 0.0f, 1.0f);
+        pendingPresent_ = true;
+    }
+    commandCv_.notify_one();
+}
+
 void D3D12VideoRenderer::ConfigureUiMenuOverlay(
     std::shared_ptr<const VideoUiOverlayBitmap> overlay,
+    const UiMenuPresentation& presentation,
     const bool requestImmediatePresent) {
     {
         std::scoped_lock lock(commandMutex_);
-        overlaySlots_[1].bitmap = std::move(overlay);
+        overlaySlots_[1] = {std::move(overlay), presentation};
         pendingPresent_ = pendingPresent_ || requestImmediatePresent;
     }
     commandCv_.notify_one();
 }
 
 void D3D12VideoRenderer::ConfigureUiMenuOverlayPresentation(
-    const int destinationX,
-    const int destinationY,
-    const int displayWidth,
-    const int displayHeight,
-    const float opacity,
+    const UiMenuPresentation& presentation,
     const bool requestImmediatePresent) {
     {
         std::scoped_lock lock(commandMutex_);
-        overlaySlots_[1].presentation = {
-            destinationX, destinationY, displayWidth, displayHeight, opacity};
+        overlaySlots_[1].presentation = presentation;
         pendingPresent_ = pendingPresent_ || requestImmediatePresent;
     }
     commandCv_.notify_one();
@@ -660,9 +674,9 @@ bool D3D12VideoRenderer::Render(const NativeVideoFrame& frame) {
         return false;
     }
     const auto hasValidSoftwareLayout = [](const NativeYuvPlanes& planes) {
-        return planes.data && BuildSoftwareYuvUploadLayout(
+        return (planes.decoded || planes.data) && BuildSoftwareYuvUploadLayout(
             planes.width, planes.height, planes.yStride, planes.uvStride,
-            planes.bitDepth, planes.data->size()).valid;
+            planes.bitDepth, planes.decoded ? planes.retainedBytes : planes.data->size()).valid;
     };
     if ((!frame.HasD3D12Texture() && frame.HasYuv() &&
          !hasValidSoftwareLayout(frame.yuv)) ||
@@ -731,11 +745,13 @@ void D3D12VideoRenderer::Clear() {
 void D3D12VideoRenderer::RenderThreadMain() {
     const HRESULT comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInitialized = SUCCEEDED(comResult);
-    const bool initialized = InitializeGpu();
-    state_.store(initialized ? VideoRendererState::Ready : VideoRendererState::Failed);
-    if (initialized) {
-        publishedDevice_.store(device_.Get());
+    {
+        std::scoped_lock lock(commandMutex_);
+        ApplyPendingColorLocked();
     }
+    const bool initialized = InitializeGpu();
+    if (initialized) publishedDevice_.store(device_.Get());
+    state_.store(initialized ? VideoRendererState::Ready : VideoRendererState::Failed);
     NotifyInitialization(state_.load());
 
     while (initialized) {
@@ -750,7 +766,7 @@ void D3D12VideoRenderer::RenderThreadMain() {
             std::unique_lock lock(commandMutex_);
             const auto hasCommand = [this]() {
                 return stopRequested_ || pendingResize_ || pendingClear_ || pendingPresent_ ||
-                       pendingMlInitialization_ || pendingInterpolationReset_ ||
+                       pendingMlInitialization_ || pendingColor_ ||
                        pendingFrame_ || !pendingGraphInputs_.empty() || !retiredFrames_.empty();
             };
             if (pendingGeneratedSlots_.empty()) {
@@ -765,7 +781,7 @@ void D3D12VideoRenderer::RenderThreadMain() {
             clear = std::exchange(pendingClear_, false);
             repeat = std::exchange(pendingPresent_, false);
             initializeMl = std::exchange(pendingMlInitialization_, false);
-            resetInterpolation = std::exchange(pendingInterpolationReset_, false);
+            resetInterpolation = ApplyPendingColorLocked();
             retiredFrames_.clear();
             activeOverlaySlots_ = overlaySlots_;
             activeSubtitleSettings_ = subtitleSettings_;
@@ -1848,7 +1864,7 @@ Output main(uint id : SV_VertexID) {
     o.position = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 })";
-    const std::string pixelShader = std::string(R"(
+    const std::string pixelShader = std::string(kYuvSamplingHlsl) + std::string(R"(
 Texture2DArray<float> sourceY : register(t0);
 Texture2DArray<float2> sourceUv : register(t1);
 Texture2DArray<float> enhancementY : register(t2);
@@ -1864,22 +1880,6 @@ cbuffer CompositionConstants : register(b0) {
     float4 hdr10PlusCurve[4];
     float4 hdrToneCurve[5];
 };
-float3 yuv_to_rgb(float y, float2 uv, bool forceBt2020) {
-    bool full = modes.y != 0;
-    bool tenBit = (modes.w & 1) != 0;
-    float black = tenBit ? 64.0 / 1023.0 : 16.0 / 255.0;
-    float lumaRange = tenBit ? 876.0 / 1023.0 : 219.0 / 255.0;
-    float chromaRange = tenBit ? 896.0 / 1023.0 : 224.0 / 255.0;
-    float yy = max(0.0, (y - (full ? 0.0 : black)) / (full ? 1.0 : lumaRange));
-    float cb = (uv.x - 0.5) / (full ? 1.0 : chromaRange);
-    float cr = (uv.y - 0.5) / (full ? 1.0 : chromaRange);
-    float kr = forceBt2020 || modes.x == 3 ? 0.2627 : (modes.x == 2 ? 0.2990 : 0.2126);
-    float kb = forceBt2020 || modes.x == 3 ? 0.0593 : (modes.x == 2 ? 0.1140 : 0.0722);
-    float kg = 1.0 - kr - kb;
-    return max(float3(yy + (2.0 - 2.0 * kr) * cr,
-                      yy - 2.0 * kb * (1.0 - kb) / kg * cb - 2.0 * kr * (1.0 - kr) / kg * cr,
-                      yy + (2.0 - 2.0 * kb) * cb), 0.0);
-}
 float3 pq_to_nits(float3 v) {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
@@ -2047,7 +2047,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
         encoded=dovi_decode_reshaped(0,composed); canonical2020=true;
     } else if (doviSignalMeta[0].x>0.5) {
         encoded=dovi_decode_single_layer(0,saturate(float3(y,chroma)*doviSignalMeta[0].w)); canonical2020=true;
-    } else encoded=yuv_to_rgb(y,chroma,false);
+    } else encoded=yuv_to_rgb(y,chroma,modes);
     float3 linearNits;
     if (doviSignalMeta[0].x>0.5 || modes.z == 2) linearNits = pq_to_nits(encoded);
     else if (modes.z == 3) linearNits = hlg_to_nits(encoded);
@@ -2070,7 +2070,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     return float4(linear_to_srgb(max(linearNits,0.0)/100.0),1.0);
 })";
     doviPixelShaderSource_ = pixelShader;
-    constexpr char basePixelShader[] = R"(
+    const std::string basePixelShader = std::string(kYuvSamplingHlsl) + R"(
 Texture2DArray<float> sourceY : register(t0);
 Texture2DArray<float2> sourceUv : register(t1);
 SamplerState linearClamp : register(s0);
@@ -2084,23 +2084,6 @@ cbuffer CompositionConstants : register(b0) {
     float4 hdr10PlusCurve[4];
     float4 hdrToneCurve[5];
 };
-float3 yuv_to_rgb(float y, float2 uv) {
-    bool full = modes.y != 0;
-    bool tenBit = (modes.w & 1) != 0;
-    float black = tenBit ? 64.0 / 1023.0 : 16.0 / 255.0;
-    float lumaRange = tenBit ? 876.0 / 1023.0 : 219.0 / 255.0;
-    float chromaRange = tenBit ? 896.0 / 1023.0 : 224.0 / 255.0;
-    float yy = max(0.0, (y - (full ? 0.0 : black)) / (full ? 1.0 : lumaRange));
-    float cb = (uv.x - 0.5) / (full ? 1.0 : chromaRange);
-    float cr = (uv.y - 0.5) / (full ? 1.0 : chromaRange);
-    float kr = modes.x == 3 ? 0.2627 : (modes.x == 2 ? 0.2990 : 0.2126);
-    float kb = modes.x == 3 ? 0.0593 : (modes.x == 2 ? 0.1140 : 0.0722);
-    float kg = 1.0 - kr - kb;
-    return max(float3(yy + (2.0 - 2.0 * kr) * cr,
-                      yy - 2.0 * kb * (1.0 - kb) / kg * cb -
-                           2.0 * kr * (1.0 - kr) / kg * cr,
-                      yy + (2.0 - 2.0 * kb) * cb), 0.0);
-}
 float3 pq_to_nits(float3 v) {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
@@ -2211,9 +2194,8 @@ float3 apply_hdr_display_mapping(float3 sourceNits) {
 }
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     float2 sampleUv = lerp(sourceRect.xy, sourceRect.zw, saturate(uv));
-    float3 encoded = yuv_to_rgb(
-        sourceY.Sample(linearClamp, float3(sampleUv, 0.0)),
-        sourceUv.Sample(linearClamp, float3(sampleUv, 0.0)));
+    float3 encoded = sample_yuv420(sourceY, sourceUv, linearClamp, sampleUv,
+                                   sourceRect, enhancementRect, fwidth(sampleUv), modes);
     // RGB10 is the subtitle/UI composition surface for native HLG. The video
     // processor performs the only RGB-to-P010 conversion after this pass.
     if (tone.x > 1.5 && modes.z == 3)
@@ -2402,7 +2384,7 @@ float4 main(float4 position : SV_POSITION,float2 uv : TEXCOORD0) : SV_Target {
     Microsoft::WRL::ComPtr<ID3DBlob> rgbPs;
     if (FAILED(D3DCompile(vertexShader, std::strlen(vertexShader), nullptr, nullptr, nullptr,
                           "main", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vs, &errors)) ||
-        FAILED(D3DCompile(basePixelShader, std::strlen(basePixelShader), nullptr, nullptr, nullptr,
+        FAILED(D3DCompile(basePixelShader.data(), basePixelShader.size(), nullptr, nullptr, nullptr,
                           "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &errors)) ||
         FAILED(D3DCompile(rgbPixelShader.data(), rgbPixelShader.size(), nullptr, nullptr, nullptr,
                           "main", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &rgbPs, &errors))) {
@@ -2646,7 +2628,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     overlayParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     overlayParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     overlayParameters[1].Constants.ShaderRegister = 0;
-    overlayParameters[1].Constants.Num32BitValues = 8;
+    overlayParameters[1].Constants.Num32BitValues = 12;
     overlayParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_STATIC_SAMPLER_DESC overlaySampler{};
     overlaySampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
@@ -2678,7 +2660,12 @@ cbuffer OverlayConstants : register(b0) {
     uint alphaFromRgb;
     float sdrWhiteNits;
     float hdrComposition;
-    float4 padding;
+    float2 menuSize;
+    float2 textureSize;
+    float contentOpacity;
+    float contentOffsetY;
+    float footerHeight;
+    float cornerRadius;
 };
 float3 srgb_to_linear(float3 c) {
     return lerp(pow((c + 0.055) / 1.055, 2.4), c / 12.92,
@@ -2699,10 +2686,37 @@ float3 linear_to_g22(float3 linearRgb) {
     return pow(saturate(linearRgb),1.0/2.2);
 }
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
-    float4 color = source.Sample(linearClamp, saturate(uv));
+    // Expand the panel without scaling the text or the button in its footer.
+    // The full-size menu bitmap stays resident throughout the transition.
+    float content = 1.0;
+    if (menuSize.x > 0.0) {
+        float2 pixel = uv * menuSize;
+        float2 corner = max(abs(pixel - menuSize * 0.5) - menuSize * 0.5 + cornerRadius, 0.0);
+        if (dot(corner, corner) > cornerRadius * cornerRadius) return 0.0;
+        if (pixel.y >= menuSize.y - footerHeight + 1.0) {
+            pixel += textureSize - menuSize;
+        } else {
+            pixel.y -= contentOffsetY;
+            content = contentOpacity;
+        }
+        uv = pixel / textureSize;
+    }
+    float4 color = source.SampleLevel(linearClamp, saturate(uv), 0);
+    if (content < 1.0) {
+        // Same opaque panel color as MainWindow::DrawSubtitleMenu.
+        color.rgb = lerp(float3(21, 23, 27) / 255.0, color.rgb, content);
+    }
     float alpha;
     float3 straight;
-    if (alphaFromRgb != 0) {
+    if (alphaFromRgb == 2) {
+        // Transport glyphs are drawn onto black. Reconstruct coverage over
+        // a continuous scrim in display space before the HDR conversion.
+        float coverage = max(color.r, max(color.g, color.b));
+        float scrim = 0.94 * smoothstep(0.0, 0.95, uv.y);
+        float a = lerp(scrim, 1.0, coverage);
+        alpha = a * saturate(opacity);
+        straight = saturate(color.rgb / max(a, 0.00001));
+    } else if (alphaFromRgb != 0) {
         // GDI leaves the alpha channel at zero. Match the D3D11 path: RGB is a
         // binary coverage mask, while the original RGB values remain the UI
         // color. Deriving continuous alpha from RGB makes dark menu panels
@@ -3045,12 +3059,8 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
         return false;
     }
 
-    GpuFencePoint computeDependency;
-    const auto computeCompletion = sourceComputeCompletions_.find(
-        {frame.timelineSerial, frame.serial});
-    if (computeCompletion != sourceComputeCompletions_.end()) {
-        computeDependency = computeCompletion->second;
-    }
+    const GpuFencePoint computeDependency = frame.hardwareFrameRef
+        ? frame.hardwareFrameRef->preprocess : GpuFencePoint{};
     const bool hdrOutput = SetHdrOutputState(
         frame, HdrOutputEnabled(frame, videoSettings_, displayCapabilities_,
                                 hdr10ColorSpaceSupported_));
@@ -3066,9 +3076,6 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
         return false;
     }
     libplaceboRenderFailureLogged_ = false;
-    if (computeCompletion != sourceComputeCompletions_.end()) {
-        sourceComputeCompletions_.erase(computeCompletion);
-    }
 
     if (FAILED(allocators_[backBufferIndex]->Reset()) ||
         FAILED(commandList_->Reset(allocators_[backBufferIndex].Get(), rgbPipeline_.Get()))) {
@@ -3119,8 +3126,7 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
     constants.hdrOutput = hdrOutput ? 1.0f : 0.0f;
     constants.sourcePeakNits = FrameSourcePeakNits(frame);
     constants.targetPeakNits = targetPeakNits;
-    const bool fixedInterpolationDisplayDomain =
-        interpolationRequested_.load(std::memory_order_acquire);
+    const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         frame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
     FillHdr10PlusConstants(constants, frame,
@@ -3170,8 +3176,7 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
             L"frame graph libplacebo overlay submit failed reason=" + graphSubmit.reason);
         return false;
     }
-    sourceGraphicsCompletions_[{frame.timelineSerial, frame.serial}] =
-        graphSubmit.completion;
+    if (frame.hardwareFrameRef) frame.hardwareFrameRef->graphics = graphSubmit.completion;
 
     if (!PresentComposedFrame(
             backBufferIndex, graphSubmit.completion, false)) {
@@ -3347,8 +3352,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
     constants.hdrOutput = nativeHlg ? 2.0f : (hdrOutput ? 1.0f : 0.0f);
     constants.sourcePeakNits = FrameSourcePeakNits(frame);
     constants.targetPeakNits = TargetPeakNits(videoSettings_, displayCapabilities_);
-    const bool fixedInterpolationDisplayDomain =
-        interpolationRequested_.load(std::memory_order_acquire);
+    const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         frame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
     FillHdr10PlusConstants(constants, frame,
@@ -3445,13 +3449,10 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
             L"RGB upload composite submit failed reason=" + graphSubmit.reason);
         return false;
     }
-    sourceGraphicsCompletions_[{frame.timelineSerial, frame.serial}] =
-        graphSubmit.completion;
     if (!PresentComposedFrame(
             backBufferIndex, graphSubmit.completion, nativeHlg)) {
         return false;
     }
-    inFlightFrames_[backBufferIndex] = std::make_unique<NativeVideoFrame>(frame);
     AnchorGeneratedFrames(frame, std::chrono::steady_clock::now());
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3474,10 +3475,10 @@ bool D3D12VideoRenderer::PrepareSoftwareYuvUpload(
     const NativeYuvPlanes& planes,
     YuvFrameUploadCache& cache,
     NativeVideoFrame& residentFrame) {
-    if (!planes.data) return false;
+    if (!planes.decoded && !planes.data) return false;
     const SoftwareYuvUploadLayout layout = BuildSoftwareYuvUploadLayout(
         planes.width, planes.height, planes.yStride, planes.uvStride,
-        planes.bitDepth, planes.data->size());
+        planes.bitDepth, planes.decoded ? planes.retainedBytes : planes.data->size());
     if (!layout.valid) {
         Log(LogLevel::Warning, L"software YUV frame rejected because its layout is invalid");
         return false;
@@ -3558,28 +3559,33 @@ bool D3D12VideoRenderer::PrepareSoftwareYuvUpload(
         cache.uploadCapacity = uploadBytes;
     }
 
-    const std::array sourceOffsets{layout.lumaOffset, layout.chromaOffset};
-    const std::array sourceStrides{
-        static_cast<std::size_t>(planes.yStride),
-        static_cast<std::size_t>(planes.uvStride)};
-    const std::array sourceRowBytes{layout.lumaRowBytes, layout.chromaRowBytes};
-    const std::array sourceRowCounts{
-        static_cast<UINT>(layout.lumaRows),
-        static_cast<UINT>(layout.chromaRows)};
-    const std::uint8_t* source = planes.data->data();
-    auto* upload = static_cast<std::uint8_t*>(cache.mappedUpload);
-    for (std::size_t plane = 0; plane < 2; ++plane) {
-        auto* destination = upload + cache.footprints[plane].Offset;
-        for (UINT row = 0; row < cache.rowCounts[plane]; ++row) {
-            auto* destinationRow = destination + static_cast<std::size_t>(row) *
-                cache.footprints[plane].Footprint.RowPitch;
-            std::memset(destinationRow, 0,
-                        static_cast<std::size_t>(cache.rowSizes[plane]));
-            if (row < sourceRowCounts[plane]) {
-                std::memcpy(destinationRow,
-                            source + sourceOffsets[plane] +
-                                static_cast<std::size_t>(row) * sourceStrides[plane],
-                            sourceRowBytes[plane]);
+    // After the back-buffer fence retires, UI redraws can reuse an unchanged
+    // decoded texture. Only a successful submission publishes the cache key.
+    if (!planes.decoded || cache.uploadedFrame.lock() != planes.decoded) {
+        cache.uploadedFrame.reset();
+        auto* upload = static_cast<std::uint8_t*>(cache.mappedUpload);
+        auto* y = upload + cache.footprints[0].Offset;
+        auto* uv = upload + cache.footprints[1].Offset;
+        const auto yPitch = cache.footprints[0].Footprint.RowPitch;
+        const auto uvPitch = cache.footprints[1].Footprint.RowPitch;
+        if (planes.decoded) {
+            const auto source = InspectSoftware420(*planes.decoded);
+            if (!source.bitDepth || source.bitDepth != planes.bitDepth ||
+                planes.decoded->width != planes.width || planes.decoded->height != planes.height) {
+                return false;
+            }
+            WriteSoftware420(*planes.decoded, source, y, yPitch, uv, uvPitch);
+        } else {
+            // D3D12 copies the active row bytes only, never the pitch padding.
+            const auto* data = planes.data->data();
+            for (int row = 0; row < layout.lumaRows; ++row) {
+                std::memcpy(y + static_cast<std::size_t>(row) * yPitch,
+                            data + static_cast<std::size_t>(row) * planes.yStride, layout.lumaRowBytes);
+            }
+            for (int row = 0; row < layout.chromaRows; ++row) {
+                std::memcpy(uv + static_cast<std::size_t>(row) * uvPitch,
+                            data + layout.chromaOffset + static_cast<std::size_t>(row) * planes.uvStride,
+                            layout.chromaRowBytes);
             }
         }
     }
@@ -3639,7 +3645,9 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     NativeVideoFrame residentEnhancement;
     YuvFrameUploadCache* baseUpload = nullptr;
     YuvFrameUploadCache* enhancementUpload = nullptr;
+    uint64_t uploadUs = 0;
     if (softwareBase || softwareEnhancement) {
+        const auto uploadStart = std::chrono::steady_clock::now();
         residentFrame = frame;
         if (softwareBase) {
             baseUpload = &yuvFrameUploadCaches_[backBufferIndex][0];
@@ -3662,6 +3670,8 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
                 return false;
             }
         }
+        uploadUs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - uploadStart).count());
     }
     const NativeVideoFrame& renderFrame = softwareBase || softwareEnhancement
         ? residentFrame
@@ -3702,7 +3712,8 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
         return false;
     }
 
-    if (baseUpload) RecordSoftwareYuvUpload(*baseUpload);
+    const bool uploadBase = baseUpload && baseUpload->uploadedFrame.expired();
+    if (uploadBase) RecordSoftwareYuvUpload(*baseUpload);
     if (enhancementUpload) RecordSoftwareYuvUpload(*enhancementUpload);
 
     const D3D12_RESOURCE_DESC sourceDesc = renderFrame.d3d12Texture->GetDesc();
@@ -3719,7 +3730,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
         enhancementPlane0 = std::min(enhancement->d3d12Subresource, enhancementArray - 1);
         enhancementPlane1 = enhancementPlane0 + enhancementArray;
     }
-    std::vector<D3D12_RESOURCE_BARRIER> beginBarriers{
+    std::array<D3D12_RESOURCE_BARRIER, 5> beginBarriers{
         TransitionBarrier(backBuffers_[backBufferIndex].Get(),
                           D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                           D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET),
@@ -3732,18 +3743,18 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
                                      : D3D12_RESOURCE_STATE_COMMON,
                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
     if (enhancement) {
-        beginBarriers.push_back(TransitionBarrier(
+        beginBarriers[3] = TransitionBarrier(
             enhancement->d3d12Texture.Get(), enhancementPlane0,
             enhancementUpload ? D3D12_RESOURCE_STATE_COPY_DEST
                               : D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
-        beginBarriers.push_back(TransitionBarrier(
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        beginBarriers[4] = TransitionBarrier(
             enhancement->d3d12Texture.Get(), enhancementPlane1,
             enhancementUpload ? D3D12_RESOURCE_STATE_COPY_DEST
                               : D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE));
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
-    commandList_->ResourceBarrier(static_cast<UINT>(beginBarriers.size()), beginBarriers.data());
+    commandList_->ResourceBarrier(enhancement ? 5u : 3u, beginBarriers.data());
 
     D3D12_CPU_DESCRIPTOR_HANDLE srvCpu = srvHeap_->GetCPUDescriptorHandleForHeapStart();
     srvCpu.ptr += static_cast<SIZE_T>(backBufferIndex * 4) * srvIncrement_;
@@ -3808,6 +3819,10 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     constants.enhancementSourceUv[1] = enhancementRect.top;
     constants.enhancementSourceUv[2] = enhancementRect.right;
     constants.enhancementSourceUv[3] = enhancementRect.bottom;
+    if (!requiresDolbyVisionPipeline) {
+        FillYuvSampling(constants.enhancementSourceUv, renderFrame.d3dTextureWidth,
+                        renderFrame.d3dTextureHeight, renderFrame.chromaLocation);
+    }
     constants.matrix = MatrixMode(renderFrame.color.matrix);
     const auto* reconstructionMetadata =
         enhancement && renderFrame.enhancementDovi && renderFrame.enhancementDovi->valid
@@ -3818,6 +3833,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     constants.range = reconstructionMetadata
         ? (reconstructionMetadata->blVideoFullRange ? 1u : 0u)
         : (renderFrame.color.range == VideoColorRange::Full ? 1u : 0u);
+    if (renderFrame.d3dFormat == DXGI_FORMAT_P016) constants.range |= 2u;
     constants.transfer = TransferMode(renderFrame.color.transfer);
     constants.primaries = (highBitDepth ? 1u : 0u) |
         (renderFrame.color.primaries == VideoColorPrimaries::Bt2020 ? 2u : 0u) |
@@ -3830,8 +3846,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     constants.hdrOutput = nativeHlg ? 2.0f : (hdrOutput ? 1.0f : 0.0f);
     constants.sourcePeakNits = FrameSourcePeakNits(renderFrame);
     constants.targetPeakNits = TargetPeakNits(videoSettings_, displayCapabilities_);
-    const bool fixedInterpolationDisplayDomain =
-        interpolationRequested_.load(std::memory_order_acquire);
+    const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         renderFrame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
     FillHdr10PlusConstants(constants, renderFrame,
@@ -3845,10 +3860,13 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
         Log(LogLevel::Info, L"HDR custom tone curve active pipeline=yuv");
     }
     commandList_->SetGraphicsRoot32BitConstants(1, 60, &constants, 0);
-    DoviShaderConstantsPair doviConstants{};
-    FillDoviShaderConstants(doviConstants, 0, renderFrame, constants.targetPeakNits);
-    std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants,
-                sizeof(doviConstants));
+    float doviSignal = 0.0f;
+    if (requiresDolbyVisionPipeline) {
+        DoviShaderConstantsPair doviConstants{};
+        FillDoviShaderConstants(doviConstants, 0, renderFrame, constants.targetPeakNits);
+        doviSignal = doviConstants.signalMeta[0][0];
+        std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants, sizeof(doviConstants));
+    }
     commandList_->SetGraphicsRootConstantBufferView(
         2, doviConstantBuffers_[backBufferIndex]->GetGPUVirtualAddress());
     commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3856,7 +3874,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     BindPresentedSubtitles(frame);
     DrawOverlays(viewport, backBufferIndex);
 
-    std::vector<D3D12_RESOURCE_BARRIER> endBarriers{
+    std::array<D3D12_RESOURCE_BARRIER, 5> endBarriers{
         TransitionBarrier(renderFrame.d3d12Texture.Get(), plane0,
                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                           baseUpload ? D3D12_RESOURCE_STATE_COPY_DEST
@@ -3870,29 +3888,24 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
                           nativeHlg ? D3D12_RESOURCE_STATE_COPY_SOURCE
                                     : D3D12_RESOURCE_STATE_PRESENT)};
     if (enhancement) {
-        endBarriers.insert(endBarriers.end() - 1, TransitionBarrier(
+        endBarriers[3] = TransitionBarrier(
             enhancement->d3d12Texture.Get(), enhancementPlane0,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             enhancementUpload ? D3D12_RESOURCE_STATE_COPY_DEST
-                              : D3D12_RESOURCE_STATE_COMMON));
-        endBarriers.insert(endBarriers.end() - 1, TransitionBarrier(
+                              : D3D12_RESOURCE_STATE_COMMON);
+        endBarriers[4] = TransitionBarrier(
             enhancement->d3d12Texture.Get(), enhancementPlane1,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             enhancementUpload ? D3D12_RESOURCE_STATE_COPY_DEST
-                              : D3D12_RESOURCE_STATE_COMMON));
+                              : D3D12_RESOURCE_STATE_COMMON);
     }
-    commandList_->ResourceBarrier(static_cast<UINT>(endBarriers.size()), endBarriers.data());
+    commandList_->ResourceBarrier(enhancement ? 5u : 3u, endBarriers.data());
     if (FAILED(commandList_->Close())) return false;
     GpuFencePoint decodeDependency;
     decodeDependency.fence = renderFrame.d3d12ReadyFence;
     decodeDependency.value = renderFrame.d3d12ReadyFenceValue;
-    GpuFencePoint frameComputeDependency;
-    const auto computeCompletion = sourceComputeCompletions_.find(
-        {renderFrame.timelineSerial, renderFrame.serial});
-    if (computeCompletion != sourceComputeCompletions_.end()) {
-        frameComputeDependency = computeCompletion->second;
-        sourceComputeCompletions_.erase(computeCompletion);
-    }
+    const GpuFencePoint frameComputeDependency = frame.hardwareFrameRef
+        ? frame.hardwareFrameRef->preprocess : GpuFencePoint{};
     GpuFencePoint enhancementDependency;
     if (enhancement) {
         enhancementDependency.fence = enhancement->d3d12ReadyFence;
@@ -3906,12 +3919,12 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
         Log(LogLevel::Error, L"frame graph composite submit failed reason=" + graphSubmit.reason);
         return false;
     }
-    sourceGraphicsCompletions_[{renderFrame.timelineSerial, renderFrame.serial}] =
-        graphSubmit.completion;
-    if (!dolbyVisionD3D12Logged_ && doviConstants.signalMeta[0][0] > 0.5f) {
+    if (frame.hardwareFrameRef) frame.hardwareFrameRef->graphics = graphSubmit.completion;
+    if (uploadBase) baseUpload->uploadedFrame = frame.yuv.decoded;
+    if (!dolbyVisionD3D12Logged_ && doviSignal > 0.5f) {
         dolbyVisionD3D12Logged_ = true;
         Log(LogLevel::Info,
-            doviConstants.signalMeta[0][0] > 1.5f
+            doviSignal > 1.5f
                 ? L"Dolby Vision reconstruction path=d3d12_rpu+el_fel+nlq canonical=bt2020_pq"
                 : L"Dolby Vision reconstruction path=d3d12_rpu_reshape canonical=bt2020_pq");
     }
@@ -3920,7 +3933,11 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
             backBufferIndex, graphSubmit.completion, nativeHlg)) {
         return false;
     }
-    inFlightFrames_[backBufferIndex] = std::make_unique<NativeVideoFrame>(frame);
+    // CPU planes have already been copied into the back-buffer upload heap.
+    // Only decoder-owned GPU surfaces need to stay alive until its fence.
+    if (frame.HasD3D12Texture() || frame.HasEnhancementD3D12Texture()) {
+        inFlightFrames_[backBufferIndex] = std::make_unique<NativeVideoFrame>(frame);
+    }
     AnchorGeneratedFrames(frame, std::chrono::steady_clock::now());
 
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -3930,8 +3947,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
         ++renderStats_.frames;
         if (baseUpload || enhancementUpload) {
             ++renderStats_.softwareYuvFrames;
-            renderStats_.yuvUploadUs +=
-                static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
+            renderStats_.yuvUploadUs += uploadUs;
         } else {
             ++renderStats_.hardwareFrames;
         }
@@ -3982,7 +3998,7 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
     }
     IMlFrameInterpolationExecutor* executor =
         mlExecutor_.load(std::memory_order_acquire);
-    if (!interpolationRequested_.load(std::memory_order_acquire) || !executor ||
+    if (!videoSettings_.frameInterpolationEnabled || !executor ||
         !executor->IsReady() || (!frame.HasD3D12Texture() && !frame.HasPixels())) {
         tensorPreviousFrame_.reset();
         tensorPreviousDoviTarget_.Reset();
@@ -3990,8 +4006,6 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         tensorPreviousDoviTargetTimeline_ = 0;
         tensorPreviousDoviTargetFrameSerial_ = 0;
         tensorPreviousDoviMetadataFingerprint_ = 0;
-        sourceComputeCompletions_.clear();
-        sourceGraphicsCompletions_.clear();
         return;
     }
     const bool dolbyVisionFrame =
@@ -4026,8 +4040,6 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         tensorPreviousDoviTargetTimeline_ = 0;
         tensorPreviousDoviTargetFrameSerial_ = 0;
         tensorPreviousDoviMetadataFingerprint_ = 0;
-        sourceComputeCompletions_.clear();
-        sourceGraphicsCompletions_.clear();
     }
     if (!tensorPreviousFrame_) {
         tensorPreviousDoviTarget_.Reset();
@@ -4060,8 +4072,6 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         ? pixelIsPq(frame) : FrameCarriesHdr(frame);
     const int multiplier = InterpolationMultiplier(first, frame);
     if (multiplier <= 1) {
-        sourceComputeCompletions_.clear();
-        sourceGraphicsCompletions_.clear();
         tensorPreviousDoviTarget_.Reset();
         tensorPreviousDoviLuminanceTarget_.Reset();
         tensorPreviousDoviTargetTimeline_ = 0;
@@ -4124,8 +4134,6 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
                 static_cast<uint64_t>(multiplier - 1);
             publishedStats_ = renderStats_;
         }
-        sourceComputeCompletions_.clear();
-        sourceGraphicsCompletions_.clear();
         tensorPreviousDoviTarget_.Reset();
         tensorPreviousDoviLuminanceTarget_.Reset();
         tensorPreviousDoviTargetTimeline_ = 0;
@@ -4144,7 +4152,6 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         // importantly, do not enqueue preprocessing on the shared resource:
         // original frames must continue directly to graphics without waiting
         // behind old ML work.
-        sourceGraphicsCompletions_.erase({first.timelineSerial, first.serial});
         tensorPreviousDoviTarget_.Reset();
         tensorPreviousDoviLuminanceTarget_.Reset();
         tensorPreviousDoviTargetTimeline_ = 0;
@@ -4181,16 +4188,14 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
                 L" cadence=x" + std::to_wstring(multiplier));
     }
     GpuFencePoint orderingDependency;
+    // Both endpoints were submitted on the same graphics timeline. The
+    // later signal covers both, including redraws of a held frame.
     const auto takeGraphicsDependency = [&](const NativeVideoFrame& source) {
-        const auto found = sourceGraphicsCompletions_.find(
-            {source.timelineSerial, source.serial});
-        if (found == sourceGraphicsCompletions_.end()) return;
-        if (!orderingDependency.IsValid() ||
-            (orderingDependency.fence.Get() == found->second.fence.Get() &&
-             orderingDependency.value < found->second.value)) {
-            orderingDependency = found->second;
+        if (!source.hardwareFrameRef) return;
+        const auto& point = source.hardwareFrameRef->graphics;
+        if (point.IsValid() && point.value > orderingDependency.value) {
+            orderingDependency = point;
         }
-        sourceGraphicsCompletions_.erase(found);
     };
     takeGraphicsDependency(first);
     takeGraphicsDependency(frame);
@@ -4350,10 +4355,8 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         }
         orderingDependency = preprocess.tensor.ready;
         if (!libplaceboDolbyVisionInput && !pixelInterpolationInput) {
-            sourceComputeCompletions_[{first.timelineSerial, first.serial}] =
-                preprocess.tensor.ready;
-            sourceComputeCompletions_[{frame.timelineSerial, frame.serial}] =
-                preprocess.tensor.ready;
+            if (first.hardwareFrameRef) first.hardwareFrameRef->preprocess = preprocess.tensor.ready;
+            if (frame.hardwareFrameRef) frame.hardwareFrameRef->preprocess = preprocess.tensor.ready;
         }
         if (!EnsureGeneratedOutput(*generatedSlot, preprocess.shape)) break;
 
@@ -4918,19 +4921,6 @@ bool D3D12VideoRenderer::EnsureTextSubtitleBitmap(
         return true;
     }
 
-    const std::size_t pixelBytes = static_cast<std::size_t>(width_) * height_ * 4;
-    auto pixels = std::make_shared<std::vector<uint8_t>>(pixelBytes, 0);
-    Gdiplus::Bitmap bitmap(static_cast<INT>(width_), static_cast<INT>(height_),
-                           PixelFormat32bppPARGB);
-    if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
-
-    Gdiplus::Graphics graphics(&bitmap);
-    graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-    graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
-    graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
-    graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
-    graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
 
     const float baseFontPixels = std::clamp(videoViewport.Height * 0.048f, 20.0f, 54.0f);
     const float fontPixels = baseFontPixels * static_cast<float>(fontScale);
@@ -4961,27 +4951,31 @@ bool D3D12VideoRenderer::EnsureTextSubtitleBitmap(
     Gdiplus::Pen outline(Gdiplus::Color(220, 0, 0, 0), outlineWidth);
     outline.SetLineJoin(Gdiplus::LineJoinRound);
     Gdiplus::SolidBrush fill(Gdiplus::Color(245, 255, 255, 255));
-    graphics.DrawPath(&outline, &textPath);
-    graphics.FillPath(&fill, &textPath);
-
-    Gdiplus::BitmapData bitmapData{};
-    Gdiplus::Rect lockRect(0, 0, static_cast<INT>(width_), static_cast<INT>(height_));
-    if (bitmap.LockBits(&lockRect, Gdiplus::ImageLockModeRead,
-                        PixelFormat32bppPARGB, &bitmapData) != Gdiplus::Ok) {
-        return false;
+    // Draw directly into the upload source. Integer translation preserves
+    // subpixel glyph placement, even for letterboxing and negative offsets.
+    Gdiplus::RectF bounds;
+    const auto band = textPath.GetBounds(&bounds, nullptr, &outline) == Gdiplus::Ok
+        ? BuildSubtitleBand(static_cast<int>(height_), bounds.Y, bounds.Height)
+        : SubtitleBand{0, static_cast<int>(height_)};
+    const int stride = static_cast<int>(width_) * 4;
+    auto pixels = std::make_shared<std::vector<uint8_t>>(static_cast<std::size_t>(stride) * band.height, 0);
+    {
+        Gdiplus::Bitmap bitmap(static_cast<INT>(width_), band.height, stride,
+                               PixelFormat32bppPARGB, pixels->data());
+        if (bitmap.GetLastStatus() != Gdiplus::Ok) return false;
+        Gdiplus::Graphics graphics(&bitmap);
+        graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        graphics.SetCompositingMode(Gdiplus::CompositingModeSourceOver);
+        graphics.SetCompositingQuality(Gdiplus::CompositingQualityHighQuality);
+        graphics.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+        graphics.TranslateTransform(0.0f, -static_cast<float>(band.top));
+        graphics.DrawPath(&outline, &textPath);
+        graphics.FillPath(&fill, &textPath);
     }
-    const auto* source = static_cast<const uint8_t*>(bitmapData.Scan0);
-    const int sourceStride = bitmapData.Stride;
-    const std::size_t destinationStride = static_cast<std::size_t>(width_) * 4;
-    for (UINT row = 0; row < height_; ++row) {
-        const uint8_t* sourceRow = sourceStride >= 0
-            ? source + static_cast<std::size_t>(sourceStride) * row
-            : source + static_cast<std::size_t>(-sourceStride) * (height_ - 1 - row);
-        std::memcpy(pixels->data() + destinationStride * row, sourceRow,
-                    destinationStride);
-    }
-    bitmap.UnlockBits(&bitmapData);
 
+    textSubtitleTop_ = band.top;
+    textSubtitleHeight_ = band.height;
     textSubtitlePixels_ = std::move(pixels);
     textSubtitleText_ = text;
     textSubtitleViewport_ = videoViewport;
@@ -4997,7 +4991,7 @@ bool D3D12VideoRenderer::EnsureTextSubtitleBitmap(
     }
     Log(LogLevel::Debug,
         L"subtitle text fallback surface=" + std::to_wstring(width_) + L"x" +
-            std::to_wstring(height_) + L" lines=" +
+            std::to_wstring(textSubtitleHeight_) + L" lines=" +
             std::to_wstring(CountSubtitleLines(text)));
     return true;
 }
@@ -5028,13 +5022,12 @@ bool D3D12VideoRenderer::DrawOverlays(const D3D12_VIEWPORT& videoViewport,
         float displayWidth = 0.0f;
         float displayHeight = 0.0f;
         float opacity = 1.0f;
+        UiMenuPresentation menu;
         uint64_t serial = 0;
         std::size_t overlaySlotIndex = 0;
         bool alphaFromRgb = false;
         bool subtitle = false;
     };
-    std::vector<DrawItem> items;
-    items.reserve(kMaxOverlayTextures);
     std::size_t activeUiOverlayCount = 0;
     for (const OverlaySlot& slot : activeOverlaySlots_) {
         if (slot.bitmap && slot.bitmap->bgraPremultiplied &&
@@ -5042,6 +5035,14 @@ bool D3D12VideoRenderer::DrawOverlays(const D3D12_VIEWPORT& videoViewport,
             ++activeUiOverlayCount;
         }
     }
+    if (!activeUiOverlayCount && presentedSubtitleBitmaps_.empty() && presentedSubtitleText_.empty()) {
+        textSubtitlePixels_.reset();
+        textSubtitleText_.clear();
+        return true;
+    }
+    std::vector<DrawItem> items;
+    items.reserve(std::min<std::size_t>(kMaxOverlayTextures,
+                  activeUiOverlayCount + std::max<std::size_t>(1, presentedSubtitleBitmaps_.size())));
     const std::size_t subtitleItemLimit = kMaxOverlayTextures -
         std::min<std::size_t>(activeUiOverlayCount, kMaxOverlayTextures);
     bool hasDrawableSubtitleBitmap = false;
@@ -5084,11 +5085,12 @@ bool D3D12VideoRenderer::DrawOverlays(const D3D12_VIEWPORT& videoViewport,
         DrawItem item;
         item.pixels = textSubtitlePixels_;
         item.width = static_cast<int>(width_);
-        item.height = static_cast<int>(height_);
+        item.height = textSubtitleHeight_;
+        item.y = static_cast<float>(textSubtitleTop_);
         item.stride = static_cast<int>(width_ * 4);
         item.serial = textSubtitleSerial_;
         item.displayWidth = static_cast<float>(width_);
-        item.displayHeight = static_cast<float>(height_);
+        item.displayHeight = static_cast<float>(textSubtitleHeight_);
         item.subtitle = true;
         items.push_back(std::move(item));
     }
@@ -5123,12 +5125,9 @@ bool D3D12VideoRenderer::DrawOverlays(const D3D12_VIEWPORT& videoViewport,
         item.displayHeight = static_cast<float>(hasPresentation
                                                     ? slot.presentation.height
                                                     : slot.bitmap->height);
-        // D3D11 treats the live presentation opacity as the current animation
-        // value. Multiplying it by the bitmap opacity applies the fade twice.
-        item.opacity = std::clamp(hasPresentation
-                                      ? slot.presentation.opacity
-                                      : slot.bitmap->opacity,
-                                  0.0f, 1.0f);
+        if (hasPresentation) item.menu = slot.presentation;
+        item.opacity = slotIndex == 0 ? slot.opacity : std::clamp(slot.bitmap->opacity, 0.0f, 1.0f);
+        if (slotIndex == 0) item.y += (1.0f - item.opacity) * item.displayHeight * 0.08f;
         item.overlaySlotIndex = slotIndex;
         item.alphaFromRgb = slot.bitmap->alphaFromRgb;
         items.push_back(std::move(item));
@@ -5272,12 +5271,21 @@ bool D3D12VideoRenderer::DrawOverlays(const D3D12_VIEWPORT& videoViewport,
             UINT alphaFromRgb;
             float sdrWhiteNits;
             float hdrComposition;
-            float padding[4];
-        } constants{item.opacity, item.alphaFromRgb ? 1u : 0u, 203.0f,
+            float menuSize[2];
+            float textureSize[2];
+            float contentOpacity;
+            float contentOffsetY;
+            float footerHeight;
+            float cornerRadius;
+        } constants{item.opacity, item.alphaFromRgb ? (item.overlaySlotIndex == 0 ? 2u : 1u) : 0u, 203.0f,
                     nativeHlgComposition_ ? 2.0f
                                           : (swapChainHdr_ ? 1.0f : 0.0f),
-                    {}};
-        commandList_->SetGraphicsRoot32BitConstants(1, 8, &constants, 0);
+                    {static_cast<float>(item.menu.width), static_cast<float>(item.menu.height)},
+                    {static_cast<float>(item.width), static_cast<float>(item.height)},
+                    item.menu.contentOpacity, item.menu.contentOffsetY,
+                    item.menu.footerHeight, item.menu.cornerRadius};
+        static_assert(sizeof(constants) == 12 * sizeof(UINT));
+        commandList_->SetGraphicsRoot32BitConstants(1, 12, &constants, 0);
         D3D12_VIEWPORT viewport{};
         viewport.TopLeftX = item.x;
         viewport.TopLeftY = item.y;
@@ -5330,8 +5338,7 @@ bool D3D12VideoRenderer::RenderLastFrame() {
 
 bool D3D12VideoRenderer::SetHdrOutputState(const NativeVideoFrame& frame,
                                            const bool enabled) {
-    const bool fixedInterpolationDisplayDomain =
-        interpolationRequested_.load(std::memory_order_acquire);
+    const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     bool active = enabled && hdr10ColorSpaceSupported_;
     const DXGI_COLOR_SPACE_TYPE desiredColorSpace = active
         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
@@ -5516,8 +5523,6 @@ void D3D12VideoRenderer::ResetInterpolationState() {
     tensorPreviousDoviMetadataFingerprint_ = 0;
     tensorPreviousDoviTargetPeakNits_ = 0.0f;
     tensorPreviousDoviHdrOutput_ = false;
-    sourceComputeCompletions_.clear();
-    sourceGraphicsCompletions_.clear();
     for (const std::size_t slotIndex : pendingGeneratedSlots_) {
         RetireGeneratedSlot(slotIndex, false);
     }
@@ -5637,8 +5642,6 @@ void D3D12VideoRenderer::ReleaseGpu() {
     displayDomainInterpolationLuminanceGuardLogged_ = false;
     loggedEndpointLuminanceReferenceWidth_ = 0;
     loggedEndpointLuminanceReferenceHeight_ = 0;
-    sourceComputeCompletions_.clear();
-    sourceGraphicsCompletions_.clear();
     tensorPreprocessor_.Reset();
     tensorDolbyVisionPipelineLogged_ = false;
     pendingGeneratedSlots_.clear();

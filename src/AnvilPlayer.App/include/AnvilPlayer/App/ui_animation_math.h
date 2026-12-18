@@ -6,6 +6,7 @@
 // no MainWindow dependency, so they collapse to a shared header that the
 // window, paint and input files can all include.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 
@@ -18,6 +19,11 @@ constexpr auto kFullscreenTransportAnimationDuration = std::chrono::milliseconds
 constexpr auto kSubtitleMenuAnimationDuration = std::chrono::milliseconds{240};
 constexpr auto kWebUiSubtitleMenuOpenAnimationDuration = std::chrono::milliseconds{560};
 constexpr auto kWebUiSubtitleMenuCloseAnimationDuration = std::chrono::milliseconds{260};
+constexpr auto kSubtitleContentDelay = std::chrono::milliseconds{258};
+constexpr auto kSubtitleContentInDuration = std::chrono::milliseconds{352};
+constexpr auto kSubtitlePageOutDuration = std::chrono::milliseconds{140};
+constexpr auto kSubtitlePageInDuration = std::chrono::milliseconds{320};
+constexpr auto kSubtitleContentOutDuration = std::chrono::milliseconds{160};
 constexpr auto kButtonHoverAnimationDuration = std::chrono::milliseconds{180};
 constexpr auto kButtonPressAnimationDuration = std::chrono::milliseconds{220};
 constexpr auto kVolumeHoverAnimationDuration = std::chrono::milliseconds{180};
@@ -115,6 +121,19 @@ inline double Ease(const double value, const MotionCurve curve) {
     return value;
 }
 
+// Keep the delay and easing in sync with .subtitle-popover-content.
+inline double SubtitleContentAmount(const std::chrono::milliseconds elapsed,
+                                    const bool opening,
+                                    const double startAmount) {
+    if (opening) {
+        const double t = static_cast<double>((elapsed - kSubtitleContentDelay).count()) /
+                         static_cast<double>(kSubtitleContentInDuration.count());
+        return startAmount + (1.0 - startAmount) * Ease(t, MotionCurve::Fluid);
+    }
+    const double t = static_cast<double>(elapsed.count()) / static_cast<double>(kSubtitleContentOutDuration.count());
+    return startAmount * (1.0 - CubicBezierEase(t, 0.25, 0.1, 0.25, 1.0));
+}
+
 inline double AnimatedValue(const double from,
                             const double to,
                             const std::chrono::steady_clock::time_point startedAt,
@@ -131,6 +150,23 @@ inline double AnimatedValue(const double from,
     const double t = std::clamp(static_cast<double>(elapsed.count()) / static_cast<double>(duration.count()), 0.0, 1.0);
     complete = t >= 1.0;
     return from + (to - from) * Ease(t, curve);
+}
+
+inline bool UpdateButtonPress(UiMotionValue& value, const std::chrono::steady_clock::time_point now, bool& complete) {
+    constexpr auto down = kButtonPressAnimationDuration / 4;
+    const double previous = value.amount;
+    if (value.startedAt == std::chrono::steady_clock::time_point{}) {
+        complete = true;
+        return false;
+    }
+    if (now < value.startedAt + down) {
+        value.amount = AnimatedValue(value.startAmount, 1.0, value.startedAt, down, now, MotionCurve::Fluid, complete);
+    } else {
+        value.amount = AnimatedValue(1.0, 0.0, value.startedAt + down,
+                                     kButtonPressAnimationDuration - down, now, MotionCurve::Fade, complete);
+        if (complete) value.startedAt = {};
+    }
+    return std::abs(value.amount - previous) > 0.0001;
 }
 
 inline bool UpdateMotionValue(UiMotionValue& value,

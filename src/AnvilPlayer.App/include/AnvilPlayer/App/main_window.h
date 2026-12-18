@@ -2,6 +2,7 @@
 
 #include "AnvilPlayer/App/app_messages.h"
 #include "AnvilPlayer/App/d3d12_video_renderer.h"
+#include "AnvilPlayer/App/display_hdr.h"
 #include "AnvilPlayer/App/display_refresh_rate.h"
 #include "AnvilPlayer/App/embedded_ffplay.h"
 #include "AnvilPlayer/App/external_video_decoder.h"
@@ -81,8 +82,9 @@ public:
     // storage from the library window). Returns true when the WebView was
     // ready and the message was actually posted.
     bool DeliverEmbyPlaybackReport(const std::wstring& reportJson) const;
-    void SetLocalPlaybackProgressRelay(std::function<void(const std::wstring&)> callback) {
-        localPlaybackProgressRelay_ = std::move(callback);
+    void DeliverPlaybackQueue(const std::wstring& json);
+    void SetPlayerMessageRelay(std::function<void(const std::wstring&)> callback) {
+        playerMessageRelay_ = std::move(callback);
     }
     void SetEmbyPlaybackReportRequestHandler(std::function<void()> callback) {
         embyPlaybackReportRequestHandler_ = std::move(callback);
@@ -125,7 +127,7 @@ private:
     std::filesystem::path WebUiRoot() const;
     void HandleWebUiMessage(std::wstring_view message);
     void PostWebUiState(bool force = true) const;
-    std::wstring BuildWebUiStateJson() const;
+    std::wstring BuildWebUiStateJson(bool force) const;
     void SetButtonHoverTarget(int buttonIndex, bool hovered);
     void ClearButtonHoverTargets();
     void TriggerButtonPress(int buttonIndex);
@@ -165,7 +167,8 @@ private:
     bool UsesGpuFullscreenUiOverlay() const;
     void QueueGpuFullscreenUiOverlay(bool forceImmediatePresent = false);
     void QueueGpuFullscreenSubtitleMenuOverlay(bool forceImmediatePresent = false);
-    void UpdateGpuFullscreenSubtitleMenuPresentation(bool forceImmediatePresent = false);
+    UiMenuPresentation GpuFullscreenSubtitleMenuPresentation() const;
+    void UpdateGpuFullscreenSubtitleMenuPresentation();
     void InvalidateHdrToneCurveEditor() const;
 
     const anvil::playback::CapabilityReport& CachedCapabilities();
@@ -186,7 +189,9 @@ private:
                                              const anvil::playback::VideoSettings& settings) const;
     int SettingsVideoFieldCount() const;
     void ApplyDefaultHdrControlsForCurrentMedia();
-    bool ApplyAutomaticDisplayFormatForCurrentMedia();
+    bool WindowHdrEnabled() const;
+    void ApplyAutomaticDisplayFormatForCurrentMedia(bool newDisplaysOnly = false);
+    void ApplyDisplayHdrChanges(std::vector<DisplayHdrChange>& changes, bool restoring) const;
     void RestoreAutomaticDisplayFormat();
     void SetAutomaticDisplayFormat(bool enabled);
 
@@ -202,7 +207,7 @@ private:
     void UpdateSettingsScrollLayout(const anvil::playback::PlayerSettings& settings);
     void UpdateLayout();
     void UpdateInspectorPathItems(const anvil::playback::PlaybackSessionSnapshot& snapshot);
-    void UpdateVideoHost();
+    void UpdateVideoHost(const NativeVideoQueueStats* tickStats = nullptr);
     void EnsureFullscreenOverlay();
     void UpdateFullscreenOverlay();
     void EnsureTransportOverlay();
@@ -386,6 +391,7 @@ private:
     void SetFrameInterpolationEnabled(bool enabled);
     void SetFrameInterpolationMaximumHeight(int maximumHeight);
     void ToggleFullscreen();
+    void ApplyFullscreenChange();
     bool RefreshRateSyncEffective() const;
     void SetRefreshRateSyncEnabled(bool enabled);
     void SetRefreshRateMaximumMultiple(bool enabled);
@@ -498,7 +504,21 @@ private:
     bool gpuFullscreenUiOverlayActive_ = false;
     bool gpuFullscreenSubtitleMenuOverlayActive_ = false;
     bool gpuFullscreenUiOverlayLogged_ = false;
-    bool videoHostHasGpuOverlayRegion_ = false;
+    struct VideoHostRegion {
+        RECT bounds;
+        RECT subtitles;
+        RECT transport;
+        int radius;
+        bool fullscreen;
+        bool hidden;
+
+        bool Matches(const VideoHostRegion& other) const {
+            return radius == other.radius && fullscreen == other.fullscreen && hidden == other.hidden &&
+                   EqualRect(&bounds, &other.bounds) && EqualRect(&subtitles, &other.subtitles) &&
+                   EqualRect(&transport, &other.transport);
+        }
+    };
+    std::optional<VideoHostRegion> videoHostRegion_;
     bool webUiRequested_ = true;
     bool webUiActive_ = false;
     bool uiThreadResourcesReleased_ = false;
@@ -507,6 +527,9 @@ private:
     // code still branches on it; the legacy setWebUiRoute switching is gone.
     bool webUiPlayerRouteActive_ = true;
     mutable std::chrono::steady_clock::time_point lastWebUiStatePostedAt_{};
+    mutable std::chrono::steady_clock::time_point lastWebUiFullStateAt_{};
+    mutable std::filesystem::path lastWebUiMediaPath_;
+    mutable anvil::playback::PlaybackState lastWebUiPlaybackState_ = anvil::playback::PlaybackState::Empty;
     mutable std::chrono::steady_clock::time_point interpolationUiSampleStartedAt_{};
     mutable uint64_t interpolationUiHardwareBaseline_ = 0;
     mutable uint64_t interpolationUiGeneratedBaseline_ = 0;
@@ -614,8 +637,8 @@ private:
     bool hdrToneCurveDragMoved_ = false;
     bool draggingSettingsScrollThumb_ = false;
     bool hdrToneCurveExpanded_ = false;
-    bool inspectorCollapsed_ = false;
-    bool fullscreenTransportVisible_ = false;
+    bool inspectorCollapsed_ = true;
+    std::optional<std::chrono::steady_clock::time_point> fullscreenChangeAt_;
     bool subtitleMenuOpen_ = false;
     bool webUiSubtitleGeometryValid_ = false;
     bool assrtConfigured_ = false;
@@ -628,9 +651,9 @@ private:
     bool videoPressLongActive_ = false;
     bool videoPressMoved_ = false;
     bool temporaryRateActive_ = false;
-    double inspectorCollapseAmount_ = 0.0;
-    double inspectorCollapseStartAmount_ = 0.0;
-    double inspectorCollapseTarget_ = 0.0;
+    double inspectorCollapseAmount_ = 1.0;
+    double inspectorCollapseStartAmount_ = 1.0;
+    double inspectorCollapseTarget_ = 1.0;
     double progressHoverAmount_ = 0.0;
     double progressHoverStartAmount_ = 0.0;
     double progressHoverTarget_ = 0.0;
@@ -639,6 +662,8 @@ private:
     double fullscreenTransportTarget_ = 0.0;
     double subtitleMenuAmount_ = 0.0;
     double subtitleMenuStartAmount_ = 0.0;
+    double subtitleContentAmount_ = 0.0;
+    double subtitleContentStartAmount_ = 0.0;
     double subtitleMenuTarget_ = 0.0;
     double volumeHoverAmount_ = 0.0;
     double volumeHoverStartAmount_ = 0.0;
@@ -676,12 +701,16 @@ private:
     std::vector<int> audioMenuTracks_;
     std::array<UiMotionValue, kCommandAnimationSlotCount> buttonHoverAnimations_{};
     std::array<UiMotionValue, kCommandAnimationSlotCount> buttonPressAnimations_{};
+    UiMotionValue playPauseMotion_;
     enum class SubtitleMenuPage {
         Audio,
         Subtitles,
         Danmaku,
     };
     SubtitleMenuPage subtitleMenuPage_ = SubtitleMenuPage::Subtitles;
+    void SelectSubtitlePage(SubtitleMenuPage page);
+    std::optional<SubtitleMenuPage> pendingSubtitlePage_;
+    UiMotionValue subtitlePageFade_{1.0, 1.0, 1.0};
     std::vector<std::filesystem::path> recentMedia_;
     std::vector<std::filesystem::path> currentFolderEntries_;
     std::shared_ptr<InspectorFolderScanState> inspectorFolderScan_;
@@ -690,14 +719,11 @@ private:
     std::vector<InspectorPathItem> inspectorPathItems_;
     std::vector<UiButton> buttons_;
     std::vector<std::pair<HWND, IDropTarget*>> mediaDropTargets_;
-    bool automaticDisplayLeaseActive_ = false;
-    bool automaticDisplayOriginalHdrEnabled_ = false;
-    bool automaticDisplayChanged_ = false;
-    LUID automaticDisplayAdapterId_{};
-    UINT32 automaticDisplayTargetId_ = 0;
+    DisplayHdrSession automaticDisplaySession_;
     mutable HBITMAP previewBitmap_ = nullptr;
     mutable std::filesystem::path previewBitmapPath_;
-    std::function<void(const std::wstring&)> localPlaybackProgressRelay_;
+    std::function<void(const std::wstring&)> playerMessageRelay_;
+    std::wstring libraryPlaybackTitle_;
     std::function<void()> embyPlaybackReportRequestHandler_;
     std::function<void(const std::wstring&)> embyPlaybackReportAcknowledgedHandler_;
 };

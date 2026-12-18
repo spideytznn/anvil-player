@@ -27,7 +27,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <map>
 #include <string>
 #include <thread>
 
@@ -60,13 +59,11 @@ public:
     void ConfigureSubtitleSettings(const anvil::playback::SubtitleSettings& settings);
     void ConfigureUiOverlay(std::shared_ptr<const VideoUiOverlayBitmap> overlay,
                             bool requestImmediatePresent);
+    void SetUiOverlayOpacity(float opacity);
     void ConfigureUiMenuOverlay(std::shared_ptr<const VideoUiOverlayBitmap> overlay,
+                                const UiMenuPresentation& presentation,
                                 bool requestImmediatePresent);
-    void ConfigureUiMenuOverlayPresentation(int destinationX,
-                                            int destinationY,
-                                            int displayWidth,
-                                            int displayHeight,
-                                            float opacity,
+    void ConfigureUiMenuOverlayPresentation(const UiMenuPresentation& presentation,
                                             bool requestImmediatePresent);
     void OnResize();
     void SetDiagnosticsEnabled(bool enabled);
@@ -85,16 +82,10 @@ public:
     ID3D12Device* Device() const noexcept { return publishedDevice_.load(); }
 
 private:
-    struct OverlayPresentation {
-        int x = 0;
-        int y = 0;
-        int width = 0;
-        int height = 0;
-        float opacity = 1.0f;
-    };
     struct OverlaySlot {
         std::shared_ptr<const VideoUiOverlayBitmap> bitmap;
-        OverlayPresentation presentation;
+        UiMenuPresentation presentation;
+        float opacity = 1.0f;
     };
     struct GeneratedFrameSlot {
         Microsoft::WRL::ComPtr<ID3D12Resource> output;
@@ -153,6 +144,7 @@ private:
     };
 
     struct YuvFrameUploadCache {
+        std::weak_ptr<const AVFrame> uploadedFrame;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
         Microsoft::WRL::ComPtr<ID3D12Resource> upload;
         void* mappedUpload = nullptr;
@@ -237,7 +229,13 @@ private:
     bool pendingClear_ = false;
     bool pendingPresent_ = false;
     bool pendingMlInitialization_ = false;
-    bool pendingInterpolationReset_ = false;
+    struct ColorConfiguration {
+        anvil::playback::VideoSettings settings;
+        anvil::playback::DisplayCapabilities display;
+        anvil::playback::VideoColorMetadata mediaColor;
+    };
+    std::optional<ColorConfiguration> pendingColor_;
+    bool ApplyPendingColorLocked();
     bool diagnosticsEnabled_ = false;
     std::unique_ptr<NativeVideoFrame> pendingFrame_;
     std::deque<std::unique_ptr<NativeVideoFrame>> pendingGraphInputs_;
@@ -365,8 +363,6 @@ private:
     uint64_t tensorPreviousDoviMetadataFingerprint_ = 0;
     float tensorPreviousDoviTargetPeakNits_ = 0.0f;
     bool tensorPreviousDoviHdrOutput_ = false;
-    std::map<std::pair<uint64_t, uint64_t>, GpuFencePoint> sourceComputeCompletions_;
-    std::map<std::pair<uint64_t, uint64_t>, GpuFencePoint> sourceGraphicsCompletions_;
     std::chrono::milliseconds presentedOriginalPts_{0};
     uint64_t presentedOriginalTimeline_ = 0;
     std::chrono::steady_clock::time_point presentedOriginalAt_{};
@@ -397,6 +393,8 @@ private:
     D3D12_VIEWPORT textSubtitleViewport_{};
     UINT textSubtitleSurfaceWidth_ = 0;
     UINT textSubtitleSurfaceHeight_ = 0;
+    int textSubtitleTop_ = 0;
+    int textSubtitleHeight_ = 0;
     double textSubtitleFontScale_ = 1.0;
     int textSubtitleOffsetXPx_ = 0;
     int textSubtitleOffsetYPx_ = 0;

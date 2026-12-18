@@ -1,6 +1,7 @@
 #include "AnvilPlayer/App/d3d12_tensor_preprocessor.h"
 
 #include "AnvilPlayer/App/playback_timing_math.h"
+#include "AnvilPlayer/App/yuv_sampling.h"
 
 #include <algorithm>
 #include <array>
@@ -442,7 +443,7 @@ float3 display_map_encoded(uint endpoint,float3 encoded) {
 }
 )";
 
-    const std::string shader = std::string(R"(
+    const std::string shader = std::string(kYuvSamplingHlsl) + std::string(R"(
 Texture2DArray<float> firstY : register(t0);
 Texture2DArray<float2> firstUv : register(t1);
 Texture2DArray<float> secondY : register(t2);
@@ -475,23 +476,6 @@ cbuffer DisplayMappingConstants : register(b2) {
     float4 displayHdrToneCurve[2][5];
 };
 )") + std::string(D3D12DolbyVisionHlsl()) + R"(
-float3 yuv_to_rgb(float y, float2 uv, uint4 modes) {
-    bool full = modes.y != 0;
-    bool tenBit = (modes.w & 1) != 0;
-    float black = tenBit ? 64.0 / 1023.0 : 16.0 / 255.0;
-    float lumaRange = tenBit ? 876.0 / 1023.0 : 219.0 / 255.0;
-    float chromaRange = tenBit ? 896.0 / 1023.0 : 224.0 / 255.0;
-    float yy = max(0.0, (y - (full ? 0.0 : black)) / (full ? 1.0 : lumaRange));
-    float cb = (uv.x - 0.5) / (full ? 1.0 : chromaRange);
-    float cr = (uv.y - 0.5) / (full ? 1.0 : chromaRange);
-    float kr = modes.x == 2 ? 0.2990 : (modes.x == 3 ? 0.2627 : 0.2126);
-    float kb = modes.x == 2 ? 0.1140 : (modes.x == 3 ? 0.0593 : 0.0722);
-    float kg = 1.0 - kr - kb;
-    return max(float3(yy + (2.0 - 2.0 * kr) * cr,
-                      yy - 2.0 * kb * (1.0 - kb) / kg * cb -
-                           2.0 * kr * (1.0 - kr) / kg * cr,
-                      yy + (2.0 - 2.0 * kb) * cb), 0.0);
-}
 float3 pq_to_nits(float3 v) {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
@@ -663,7 +647,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
     doviShaderSource_ = shader;
-    const std::string baseShader = std::string(R"(
+    const std::string baseShader = std::string(kYuvSamplingHlsl) + std::string(R"(
 Texture2DArray<float> firstY : register(t0);
 Texture2DArray<float2> firstUv : register(t1);
 Texture2DArray<float> secondY : register(t2);
@@ -691,24 +675,6 @@ cbuffer DisplayMappingConstants : register(b2) {
     float4 displayHdr10PlusCurve[2][4];
     float4 displayHdrToneCurve[2][5];
 };
-float3 yuv_to_rgb(float y, float2 uv, uint4 modes) {
-    bool full = modes.y != 0;
-    bool tenBit = (modes.w & 1) != 0;
-    float black = tenBit ? 64.0 / 1023.0 : 16.0 / 255.0;
-    float lumaRange = tenBit ? 876.0 / 1023.0 : 219.0 / 255.0;
-    float chromaRange = tenBit ? 896.0 / 1023.0 : 224.0 / 255.0;
-    float yy = max(0.0, (y - (full ? 0.0 : black)) /
-                        (full ? 1.0 : lumaRange));
-    float cb = (uv.x - 0.5) / (full ? 1.0 : chromaRange);
-    float cr = (uv.y - 0.5) / (full ? 1.0 : chromaRange);
-    float kr = modes.x == 2 ? 0.2990 : (modes.x == 3 ? 0.2627 : 0.2126);
-    float kb = modes.x == 2 ? 0.1140 : (modes.x == 3 ? 0.0593 : 0.0722);
-    float kg = 1.0 - kr - kb;
-    return max(float3(yy + (2.0 - 2.0 * kr) * cr,
-                      yy - 2.0 * kb * (1.0 - kb) / kg * cb -
-                           2.0 * kr * (1.0 - kr) / kg * cr,
-                      yy + (2.0 - 2.0 * kb) * cb), 0.0);
-}
 float3 pq_to_nits(float3 v) {
     const float m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
     const float c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0,
@@ -777,22 +743,20 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 firstUv1 = lerp(firstSourceRect.xy, firstSourceRect.zw, p1);
     float2 secondUv0 = lerp(secondSourceRect.xy, secondSourceRect.zw, p0);
     float2 secondUv1 = lerp(secondSourceRect.xy, secondSourceRect.zw, p1);
-    float3 a0 = display_map_encoded(0,canonical(yuv_to_rgb(
-        firstY.SampleLevel(linearClamp, float3(firstUv0, 0), 0),
-        firstUv.SampleLevel(linearClamp, float3(firstUv0, 0), 0), firstModes),
-        firstModes, hlgPeakNits.x));
-    float3 a1 = display_map_encoded(0,canonical(yuv_to_rgb(
-        firstY.SampleLevel(linearClamp, float3(firstUv1, 0), 0),
-        firstUv.SampleLevel(linearClamp, float3(firstUv1, 0), 0), firstModes),
-        firstModes, hlgPeakNits.x));
-    float3 b0 = display_map_encoded(1,canonical(yuv_to_rgb(
-        secondY.SampleLevel(linearClamp, float3(secondUv0, 0), 0),
-        secondUv.SampleLevel(linearClamp, float3(secondUv0, 0), 0), secondModes),
-        secondModes, hlgPeakNits.y));
-    float3 b1 = display_map_encoded(1,canonical(yuv_to_rgb(
-        secondY.SampleLevel(linearClamp, float3(secondUv1, 0), 0),
-        secondUv.SampleLevel(linearClamp, float3(secondUv1, 0), 0), secondModes),
-        secondModes, hlgPeakNits.y));
+    float2 stepA = (firstSourceRect.zw - firstSourceRect.xy) / float2(outputSize);
+    float2 stepB = (secondSourceRect.zw - secondSourceRect.xy) / float2(outputSize);
+    float3 a0 = display_map_encoded(0,canonical(sample_yuv420(
+        firstY, firstUv, linearClamp, firstUv0, firstSourceRect, firstEnhancementRect,
+        stepA, firstModes), firstModes, hlgPeakNits.x));
+    float3 a1 = display_map_encoded(0,canonical(sample_yuv420(
+        firstY, firstUv, linearClamp, firstUv1, firstSourceRect, firstEnhancementRect,
+        stepA, firstModes), firstModes, hlgPeakNits.x));
+    float3 b0 = display_map_encoded(1,canonical(sample_yuv420(
+        secondY, secondUv, linearClamp, secondUv0, secondSourceRect, secondEnhancementRect,
+        stepB, secondModes), secondModes, hlgPeakNits.y));
+    float3 b1 = display_map_encoded(1,canonical(sample_yuv420(
+        secondY, secondUv, linearClamp, secondUv1, secondSourceRect, secondEnhancementRect,
+        stepB, secondModes), secondModes, hlgPeakNits.y));
     accumulate_scene_metrics(x, id.y, a0, b0);
     [unroll] for (uint channel = 0; channel < 3; ++channel) {
         store_pair(channel, id.y, x, a0[channel], a1[channel]);
@@ -1171,6 +1135,7 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPair(
         uv[3] = frame.sourceUvRect.bottom;
         modes[0] = MatrixMode(frame.color.matrix);
         modes[1] = frame.color.range == VideoColorRange::Full ? 1u : 0u;
+        if (frame.d3dFormat == DXGI_FORMAT_P016) modes[1] |= 2u;
         modes[2] = TransferMode(frame.color.transfer);
         const UINT highBitDepth =
             frame.d3dFormat == DXGI_FORMAT_P010 || frame.d3dFormat == DXGI_FORMAT_P016
@@ -1186,8 +1151,15 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPair(
         uv[2] = frame.sourceUvRect.right;
         uv[3] = frame.sourceUvRect.bottom;
     };
-    fillUv(firstEnhancement, constants.firstEnhancementUv);
-    fillUv(secondEnhancement, constants.secondEnhancementUv);
+    if (requiresDolbyVisionPipeline) {
+        fillUv(firstEnhancement, constants.firstEnhancementUv);
+        fillUv(secondEnhancement, constants.secondEnhancementUv);
+    } else {
+        FillYuvSampling(constants.firstEnhancementUv, first.d3dTextureWidth,
+                        first.d3dTextureHeight, first.chromaLocation);
+        FillYuvSampling(constants.secondEnhancementUv, second.d3dTextureWidth,
+                        second.d3dTextureHeight, second.chromaLocation);
+    }
     constants.outputWidth = shape.width;
     constants.outputHeight = shape.height;
     // HLG's OOTF is display-dependent. Match the original-frame shader's
@@ -1199,12 +1171,14 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPair(
     constants.secondHlgPeakNits = effectiveHlgPeakNits;
     constants.interpolationT = std::clamp(interpolationT, 0.0f, 1.0f);
     slot->commandList->SetComputeRoot32BitConstants(1, 30, &constants, 0);
-    DoviShaderConstantsPair doviConstants{};
-    FillDoviShaderConstants(
-        doviConstants, 0, first, std::max(displayMapping.tone[0][2], 100.0f));
-    FillDoviShaderConstants(
-        doviConstants, 1, second, std::max(displayMapping.tone[1][2], 100.0f));
-    std::memcpy(slot->doviConstantsMapping, &doviConstants, sizeof(doviConstants));
+    if (requiresDolbyVisionPipeline) {
+        DoviShaderConstantsPair doviConstants{};
+        FillDoviShaderConstants(
+            doviConstants, 0, first, std::max(displayMapping.tone[0][2], 100.0f));
+        FillDoviShaderConstants(
+            doviConstants, 1, second, std::max(displayMapping.tone[1][2], 100.0f));
+        std::memcpy(slot->doviConstantsMapping, &doviConstants, sizeof(doviConstants));
+    }
     slot->commandList->SetComputeRootConstantBufferView(
         2, slot->doviConstants->GetGPUVirtualAddress());
     std::memcpy(slot->displayConstantsMapping, &displayMapping,

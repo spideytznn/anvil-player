@@ -23,6 +23,8 @@ export interface MediaLibraryClient {
   upsertSourceItems: (source: LibrarySource, sourceItems: MediaItem[], sourceHomeSections?: LibraryHomeSection[]) => Promise<void>
 }
 
+const titleCollator = new Intl.Collator('zh-Hans-CN')
+
 function filterByNav(items: MediaItem[], navKey: NavKey): MediaItem[] {
   if (navKey.startsWith('source:')) {
     const sourceId = navKey.slice('source:'.length)
@@ -37,7 +39,7 @@ function filterByNav(items: MediaItem[], navKey: NavKey): MediaItem[] {
     case 'watched': return items.filter((item) => item.watched)
     case 'favorites': return items.filter((item) => item.favorite)
     case 'playlist': return items.filter((item) => item.inPlaylist || Boolean(item.playlistIds?.length))
-    case 'genre': return [...items].sort((a, b) => a.genres[0].localeCompare(b.genres[0], 'zh-Hans-CN'))
+    case 'genre': return [...items].sort((a, b) => titleCollator.compare(a.genres[0] ?? '', b.genres[0] ?? ''))
     case 'rating': return [...items].sort((a, b) => b.rating - a.rating)
     case 'release': return [...items].sort((a, b) => b.year - a.year)
     default: return items
@@ -53,10 +55,18 @@ function filterByView(items: MediaItem[], view: LibraryView): MediaItem[] {
   }
 }
 
-function filterByLibraryView(items: MediaItem[], libraryViewId?: string): MediaItem[] {
-  if (!libraryViewId) return items
-  if (!items.some((item) => item.libraryViewId)) return items
-  return items.filter((item) => item.libraryViewId === libraryViewId)
+function sectionViewId(section: LibraryHomeSection): string | undefined {
+  // Older cached latest rows only stored the owning view in the section ID.
+  const prefix = `${section.sourceId}:latest:`
+  return section.libraryViewId || (section.id.startsWith(prefix) ? section.id.slice(prefix.length) : undefined)
+}
+
+export function filterByLibraryView(items: MediaItem[], sections: LibraryHomeSection[], libraryViewId?: string): MediaItem[] {
+  if (!libraryViewId || !items.length) return items
+  const section = sections.find((row) => sectionViewId(row) === libraryViewId && row.sourceId === items[0].sourceId)
+  if (!section && !items.some((item) => item.libraryViewId)) return items
+  const previewIds = new Set(section?.cards.map((card) => card.itemId))
+  return items.filter((item) => item.libraryViewId === libraryViewId || (!item.libraryViewId && previewIds.has(item.id)))
 }
 
 function filterByMediaFilter(items: MediaItem[], filterKey: MediaFilterKey = 'all'): MediaItem[] {
@@ -78,7 +88,7 @@ function sortItems(items: MediaItem[], sortKey: SortKey, sortOrder?: SortOrder):
   const direction = sortDirection(sortOrder)
   switch (sortKey) {
     case 'title':
-      return sorted.sort((a, b) => direction * a.title.localeCompare(b.title, 'zh-Hans-CN'))
+      return sorted.sort((a, b) => direction * titleCollator.compare(a.title, b.title))
     case 'rating':
       return sorted.sort((a, b) => direction * (a.rating - b.rating))
     case 'year':
@@ -108,9 +118,7 @@ export function sortContinueWatchingItems(items: MediaItem[]): MediaItem[] {
   })
 }
 
-function matchesSearch(item: MediaItem, search: string): boolean {
-  const normalized = search.trim().toLowerCase()
-  if (!normalized) return true
+function matchesSearch(item: MediaItem, normalized: string): boolean {
   return `${item.title} ${item.originalTitle} ${item.genres.join(' ')}`
     .toLowerCase()
     .includes(normalized)
@@ -299,6 +307,7 @@ function tinyNestedItemForCache(item: MediaItem): MediaItem {
     missingSince: item.missingSince,
     mediaSourceId: item.mediaSourceId,
     providerItemId: item.providerItemId,
+    seriesId: item.seriesId,
     versionLabel: item.versionLabel,
     collectionDissolved: item.collectionDissolved,
     trailerUrl: item.trailerUrl,
@@ -524,7 +533,7 @@ export function createEmptyLibraryClient(): MediaLibraryClient {
   let items: MediaItem[] = legacyCache.items
   let homeSections: LibraryHomeSection[] = legacyCache.homeSections
   const hiddenMediaKeys = loadHiddenMediaKeys()
-  const isHidden = (item: MediaItem): boolean => hiddenIdentityKeys(item).some((key) => hiddenMediaKeys.has(key))
+  const isHidden = (item: MediaItem): boolean => hiddenMediaKeys.size > 0 && hiddenIdentityKeys(item).some((key) => hiddenMediaKeys.has(key))
   items = items.filter((item) => !isHidden(item))
   const hydration = loadPersistentCache(legacyCache).then((cached) => {
     sources = cached.sources
@@ -542,22 +551,18 @@ export function createEmptyLibraryClient(): MediaLibraryClient {
 
     async listAllItems() {
       await hydration
-      return items.filter((item) => !isHidden(item))
+      return items.slice()
     },
 
     async listItems(query) {
       await hydration
       const includesUserCollections = query.navKey === 'favorites' || query.navKey === 'playlist'
       const queryItems = query.navKey.startsWith('source:') || includesUserCollections
-        ? items.filter((item) => !isHidden(item))
-        : localLibraryItems(items.filter((item) => !isHidden(item)), sources)
-      const filteredItems = filterByMediaFilter(
-        filterByView(
-          filterByLibraryView(filterByNav(queryItems, query.navKey), query.libraryViewId),
-          query.view
-        ).filter((item) => matchesSearch(item, query.search)),
-        query.filterKey
-      )
+        ? items
+        : localLibraryItems(items, sources)
+      const viewItems = filterByView(filterByLibraryView(filterByNav(queryItems, query.navKey), homeSections, query.libraryViewId), query.view)
+      const search = query.search.trim().toLowerCase()
+      const filteredItems = filterByMediaFilter(search ? viewItems.filter((item) => matchesSearch(item, search)) : viewItems, query.filterKey)
       return (query.navKey === 'continue' || query.filterKey === 'inProgress') && query.sortKey === 'recent'
         ? sortContinueWatchingItems(filteredItems)
         : sortItems(filteredItems, query.sortKey, query.sortOrder)
@@ -570,6 +575,7 @@ export function createEmptyLibraryClient(): MediaLibraryClient {
         : homeSections
       return rows.map((section) => ({
         ...section,
+        libraryViewId: sectionViewId(section),
         cards: section.cards.filter((card) => !card.itemId || !hiddenMediaKeys.has(`${section.sourceId}|id:${card.itemId}`))
       }))
     },
@@ -577,7 +583,7 @@ export function createEmptyLibraryClient(): MediaLibraryClient {
     async getContinueWatching() {
       await hydration
       return sortContinueWatchingItems(
-        items.filter((item) => !isHidden(item) && (item.continueWatching || (item.progress > 0 && item.progress < 1)))
+        items.filter((item) => item.continueWatching || (item.progress > 0 && item.progress < 1))
       )
     },
 
@@ -603,7 +609,10 @@ export function createEmptyLibraryClient(): MediaLibraryClient {
 
     async updateItem(item) {
       await hydration
-      items = items.map((candidate) => candidate.id === item.id ? item : candidate)
+      // Keep hidden items out at every write boundary, including metadata edits.
+      items = isHidden(item)
+        ? items.filter((candidate) => candidate.id !== item.id)
+        : items.map((candidate) => candidate.id === item.id ? item : candidate)
       scheduleCacheWrite()
     },
 

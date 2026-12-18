@@ -1043,7 +1043,11 @@ async function loadFolderEpisodes(session: EmbySession, sourceId: string, item: 
   }
 }
 
-export async function loadEmbyItemDetails(session: EmbySession, item: MediaItem, signal?: AbortSignal): Promise<MediaItem> {
+export async function loadEmbyItemDetails(
+  session: EmbySession,
+  item: Pick<MediaItem, 'id' | 'libraryViewId' | 'continueWatching'>,
+  signal?: AbortSignal
+): Promise<MediaItem> {
   const sourceId = sourceIdForSession(session)
   const detail = await fetchJson<EmbyItem>(
     apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items/${item.id}`, {

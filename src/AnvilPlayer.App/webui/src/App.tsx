@@ -1,13 +1,19 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode, type Ref } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type PointerEvent, type ReactNode, type Ref } from 'react'
+import { AnimatePresence, m } from 'motion/react'
+import { depart, fade, fluid, reveal } from './motion'
+import { SlidingPages } from './SlidingPages'
+import { EpisodePanel, PlaybackInfo, usePlaybackQueue, type QueueControls } from './player/PlaybackPanels'
 import {
   Captions,
-  ChevronLeft,
-  ChevronRight,
   Download,
   Folder,
   FolderOpen,
   History,
   Info,
+  ListVideo,
+  PanelRight,
+  SkipBack,
+  SkipForward,
   Maximize2,
   Minimize2,
   Monitor,
@@ -18,7 +24,6 @@ import {
   ScrollText,
   Search,
   Settings,
-  SlidersHorizontal,
   Square,
   Volume2,
   X
@@ -38,10 +43,9 @@ import {
 } from './manager/embyClient'
 import { applyDocumentLanguage, getInitialLanguage, saveUiLanguage, type UiLanguage } from './uiSettings'
 import {
-  EMPTY_STATE,
   postNativeCommand,
   subscribeNativeMessages,
-  subscribeNativeState,
+  createPlayerStore,
   type AssrtSubtitleCandidate,
   type HdrToneCurvePoint,
   type MediaListItem,
@@ -117,7 +121,7 @@ const en = {
   hdrControls: 'HDR controls',
   hdrOutput: 'HDR output',
   autoDisplayFormat: 'Automatically match display format',
-  autoDisplayFormatHint: 'Switch Windows and player HDR output for the current video, then restore the original display state.',
+  autoDisplayFormatHint: 'Match HDR to the video on all supported displays and restore each display’s original setting when playback ends.',
   hdrDisplayPeak: 'HDR display peak',
   hdrDisplayPeakHint: 'Used by every app-side HDR mapping path. Auto reads the current Windows display; unavailable data falls back to 1000 nits.',
   detectedPeak: 'Windows detected',
@@ -267,7 +271,7 @@ const zh: Record<keyof typeof en, string> = {
   hdrControls: 'HDR 控制',
   hdrOutput: 'HDR 输出',
   autoDisplayFormat: '自动匹配显示格式',
-  autoDisplayFormatHint: '根据当前视频切换 Windows 和播放器 HDR 输出，播放结束后恢复原始显示状态。',
+  autoDisplayFormatHint: '根据片源切换播放器和所有支持 HDR 的屏幕，播放结束或关闭此功能时分别恢复各屏幕原有设置。',
   hdrDisplayPeak: 'HDR 显示峰值',
   hdrDisplayPeakHint: '用于所有由播放器处理的 HDR 映射。自动读取当前 Windows 显示器，读取不到时回退到 1000 尼特。',
   detectedPeak: 'Windows 检测值',
@@ -721,6 +725,11 @@ function useLocalPlaybackReporting(state: PlayerState): void {
   const embyItemRef = useRef({ path: '', itemId: '' })
   useEffect(() => {
     if (!state.hasMedia || !state.mediaPath || state.durationMs <= 0) return
+    const now = Date.now()
+    const last = lastPostedRef.current
+    const stateChanged = last.path !== state.mediaPath || last.playbackState !== state.playbackState
+    const distance = Math.abs(state.positionMs - last.positionMs)
+    if (!stateChanged && (distance === 0 || (distance < 5000 && now - last.at < 5000))) return
     const pendingEmbyReport = loadPendingEmbyPlaybackReport()
     if (pendingEmbyReport && playbackPathMatchesEmbyReport(state.mediaPath, pendingEmbyReport)) {
       embyItemRef.current = {
@@ -730,11 +739,6 @@ function useLocalPlaybackReporting(state: PlayerState): void {
     } else if (embyItemRef.current.path !== state.mediaPath) {
       embyItemRef.current = { path: state.mediaPath, itemId: '' }
     }
-    const now = Date.now()
-    const last = lastPostedRef.current
-    const stateChanged = last.path !== state.mediaPath || last.playbackState !== state.playbackState
-    const movedEnough = Math.abs(state.positionMs - last.positionMs) >= 5000
-    if (!stateChanged && !movedEnough && now - last.at < 5000) return
     lastPostedRef.current = { path: state.mediaPath, at: now, positionMs: state.positionMs, playbackState: state.playbackState }
     postNativeCommand({
       type: 'command',
@@ -837,6 +841,22 @@ function formatNits(nits: number, t: Copy): string {
 function formatInterpolationMultiplier(value: number): string {
   const rounded = Math.round(Math.max(1, Math.min(5, value || 1)) * 10) / 10
   return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}x`
+}
+
+function OptionalControl({ visible, children }: { visible: boolean; children: ReactNode }): JSX.Element {
+  return (
+    <AnimatePresence initial={false}>
+      {visible && (
+        <m.span className="optional-control"
+          initial={{ width: 0, opacity: 0, scale: 0.75 }}
+          animate={{ width: 'auto', opacity: 1, scale: 1 }}
+          exit={{ width: 0, opacity: 0, scale: 0.75, pointerEvents: 'none', transition: { duration: 0.16, ease: depart } }}
+          transition={{ duration: 0.32, ease: fluid }}>
+          {children}
+        </m.span>
+      )}
+    </AnimatePresence>
+  )
 }
 
 function IconButton({
@@ -1374,38 +1394,68 @@ function HdrDisplayPeakSetting({ state, t }: { state: PlayerState; t: Copy }): J
   )
 }
 
-function TopBar({ state, t }: { state: PlayerState; t: Copy }): JSX.Element {
+function TopBar({ state, t, controls, showQueue, toggleQueue, showInfo, toggleInfo }: {
+  state: PlayerState
+  t: Copy
+  controls: QueueControls
+  showQueue: boolean
+  toggleQueue: () => void
+  showInfo: boolean
+  toggleInfo: () => void
+}): JSX.Element {
+  const { queue } = controls
+  const episode = queue?.episodes[queue.current]
+  const zh = state.uiLanguage === 'zh'
+  const title = queue?.title || (state.hasMedia ? state.mediaName : '')
+  const drag = (target: EventTarget) => state.customTitleBar && target instanceof Element && !target.closest('button')
   return (
-    <header className="topbar line-panel">
+    <header className="topbar"
+      onPointerDown={(event) => {
+        if (event.button === 0 && drag(event.target)) postNativeCommand({ type: 'command', command: 'beginWindowDrag' })
+      }}
+      onDoubleClick={(event) => {
+        if (drag(event.target)) postNativeCommand({ type: 'command', command: 'toggleMaximizeWindow' })
+      }}>
       <div className="brand-area">
-        <img className="brand-mark" src="./app-icon.png" alt="" aria-hidden="true" draggable={false} />
-        <div className="brand-copy">
-          <div className="brand-name">Anvil Player</div>
-          <div className="brand-runtime">{state.runtimeLabel}</div>
-        </div>
+        <img className="brand-mark" src="./app-icon.png" alt="" draggable={false} />
+        <div className="brand-name">Anvil Player</div>
       </div>
-
       <div className="top-media">
-        <div className="media-name">{state.hasMedia ? state.mediaName : t.noMediaLoaded}</div>
-        <div className="media-meta">{state.hasMedia ? compactPath(state.mediaPath, t.none) : state.backendLabel}</div>
+        <AnimatePresence mode="wait" initial={false}>
+          <m.div {...reveal} key={title + episode?.index} className="media-name" title={title}>
+            {title}
+            {episode && <span>{episode.index} · {episode.title}</span>}
+          </m.div>
+        </AnimatePresence>
       </div>
-
-      <IconButton
-        label={state.sidebarCollapsed ? t.showInspector : t.hideInspector}
-        onClick={() => postNativeCommand({ type: 'command', command: 'toggleSidebar' })}
-      >
-        {state.sidebarCollapsed ? <ChevronLeft size={17} /> : <ChevronRight size={17} />}
-      </IconButton>
       <IconButton label={t.openMediaLabel} onClick={() => postNativeCommand({ type: 'command', command: 'open' })}>
-        <FolderOpen size={17} />
+        <FolderOpen size={18} />
       </IconButton>
-      <IconButton
-        label={t.settings}
-        active={state.inspectorTab === 'settings'}
-        onClick={() => postNativeCommand({ type: 'command', command: 'settings' })}
-      >
-        <Settings size={17} />
+      <OptionalControl visible={Boolean(episode)}>
+        <IconButton label={zh ? '选集' : 'Episodes'} active={showQueue} onClick={toggleQueue}>
+          <ListVideo size={20} />
+        </IconButton>
+      </OptionalControl>
+      <IconButton label={t.mediaInfo} active={showInfo} onClick={toggleInfo}><Info size={18} /></IconButton>
+      <IconButton label={state.sidebarCollapsed ? t.showInspector : t.hideInspector}
+        active={!state.sidebarCollapsed && state.inspectorTab !== 'settings'}
+        onClick={() => {
+          if (state.inspectorTab === 'settings') postNativeCommand({ type: 'command', command: 'inspectorRecent' })
+          if (state.sidebarCollapsed || state.inspectorTab !== 'settings') postNativeCommand({ type: 'command', command: 'toggleSidebar' })
+        }}>
+        <PanelRight size={17} />
       </IconButton>
+      <IconButton label={t.settings} active={!state.sidebarCollapsed && state.inspectorTab === 'settings'}
+        onClick={() => postNativeCommand({ type: 'command', command: !state.sidebarCollapsed && state.inspectorTab === 'settings' ? 'toggleSidebar' : 'settings' })}>
+        <Settings size={18} />
+      </IconButton>
+      {state.customTitleBar && (
+        <div className="player-window-controls">
+          <button type="button" aria-label={zh ? '最小化' : 'Minimize'} onClick={() => postNativeCommand({ type: 'command', command: 'minimizeWindow' })}><i className="is-minimize" /></button>
+          <button type="button" aria-label={zh ? '最大化或还原' : 'Maximize or restore'} onClick={() => postNativeCommand({ type: 'command', command: 'toggleMaximizeWindow' })}><i className="is-maximize" /></button>
+          <button className="is-close" type="button" aria-label={zh ? '关闭' : 'Close'} onClick={() => postNativeCommand({ type: 'command', command: 'closeWindow' })}><X size={15} /></button>
+        </div>
+      )}
     </header>
   )
 }
@@ -1436,9 +1486,10 @@ function VideoStage({ state, t }: { state: PlayerState; t: Copy }): JSX.Element 
   return (
     <main className="video-shell">
       <div className="video-stage" ref={stageRef}>
+        <AnimatePresence>
         {playbackFailed && (
-          <div className="playback-error-overlay" aria-live="assertive">
-            <div className="playback-error-panel">
+          <m.div {...fade} key="error" className="playback-error-overlay" aria-live="assertive">
+            <m.div {...reveal} className="playback-error-panel">
               <div className="playback-error-icon" aria-hidden="true">
                 <AlertTriangle size={30} />
               </div>
@@ -1453,31 +1504,30 @@ function VideoStage({ state, t }: { state: PlayerState; t: Copy }): JSX.Element 
                   <span>{t.retry}</span>
                 </button>
               </div>
-            </div>
-          </div>
+            </m.div>
+          </m.div>
         )}
         {state.hasMedia && state.buffering && !playbackFailed && !nativeRuntime && (
-          <div className="buffering-overlay" aria-live="polite">
+          <m.div {...fade} key="buffering" className="buffering-overlay" aria-live="polite">
             <span className="buffering-spinner" aria-hidden="true" />
             <span className="buffering-copy">
               <strong>{t.buffering}</strong>
               <small>{state.networkKbps > 0 ? `${state.networkKbps} KB/s` : t.waitingForNetwork}</small>
             </span>
-          </div>
+          </m.div>
         )}
         {!state.hasMedia && (
-          <div className="empty-stage">
-            <div className="empty-play">
-              <Play size={32} fill="currentColor" />
-            </div>
-            <div className="empty-title">{t.noMediaLoaded}</div>
-            <div className="empty-subtitle">{t.ready}</div>
+          <m.div {...reveal} key="empty" className="empty-stage">
+            <img className="empty-logo" src="./app-icon.png" alt="" />
+            <div className="empty-title">Anvil Player</div>
+            <div className="empty-subtitle">{state.uiLanguage === 'zh' ? '将视频拖到这里，或从本地打开' : 'Drop a video here or open a file'}</div>
             <button className="line-button text-button" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'open' })}>
               <FolderOpen size={16} />
               <span>{t.openMedia}</span>
             </button>
-          </div>
+          </m.div>
         )}
+        </AnimatePresence>
       </div>
     </main>
   )
@@ -1527,10 +1577,6 @@ function InspectorContent({
     const refreshRateSyncEffective = state.refreshRateSyncEnabled && !state.frameInterpolationEnabled
     return (
       <div className="inspector-content">
-        <div className="section-title">
-          <SlidersHorizontal size={15} />
-          <span>{t.settings}</span>
-        </div>
         <section className="settings-group">
           <div className="settings-group-title">{t.videoProcessing}</div>
           <PassthroughSetting
@@ -1723,12 +1769,21 @@ function Inspector({
     <aside className={`inspector line-panel ${state.sidebarCollapsed ? 'is-collapsed' : ''}`} aria-hidden={state.sidebarCollapsed}>
       <div className="inspector-head">
         <div>
-          <div className="panel-title">{state.inspectorTab === 'settings' ? t.settings : t.inspector}</div>
+          <AnimatePresence mode="wait" initial={false}>
+            <m.div {...fade} key={state.inspectorTab === 'settings' ? 'settings' : 'inspector'} className="panel-title">
+              {state.inspectorTab === 'settings' ? t.settings : t.inspector}
+            </m.div>
+          </AnimatePresence>
           <div className="panel-subtitle">{state.hasMedia ? state.mediaName : t.noMediaLoaded}</div>
         </div>
+        <IconButton label={t.hideInspector} onClick={() => postNativeCommand({ type: 'command', command: 'toggleSidebar' })}><X size={17} /></IconButton>
       </div>
 
+      <AnimatePresence initial={false}>
       {state.inspectorTab !== 'settings' && (
+        <m.div initial={{ height: 0, opacity: 0 }} animate={{ height: 'auto', opacity: 1 }}
+          exit={{ height: 0, opacity: 0, pointerEvents: 'none', transition: { duration: 0.18, ease: depart } }}
+          style={{ overflow: 'hidden' }}>
         <div className="inspector-tabs">
           {tabs.map((tab) => {
             const Icon = tab.icon
@@ -1747,9 +1802,13 @@ function Inspector({
             )
           })}
         </div>
+        </m.div>
       )}
+      </AnimatePresence>
 
-      <InspectorContent state={state} t={t} />
+      <SlidingPages index={state.inspectorTab === 'settings' ? tabs.length : tabs.findIndex((tab) => tab.key === state.inspectorTab)}>
+        <InspectorContent state={state} t={t} />
+      </SlidingPages>
     </aside>
   )
 }
@@ -1853,7 +1912,6 @@ function SubtitlePopover({
     '--subtitle-anchor-top': `${anchor.top}px`,
     '--subtitle-anchor-width': `${anchor.width}px`,
     '--subtitle-anchor-height': `${anchor.height}px`,
-    '--subtitle-anchor-right': `${anchor.left + anchor.width}px`,
     '--subtitle-open-left': `${layout.left}px`,
     '--subtitle-open-top': `${layout.top}px`,
     '--subtitle-popover-width': `${layout.width}px`,
@@ -1976,286 +2034,302 @@ function SubtitlePopover({
           })}
         </div>
 
-        <div className="subtitle-page-scroll">
-          {activePanel === 'subtitles' && (
-            <div className="subtitle-page">
-              <section className="subtitle-section">
-                <div className="control-title">{t.subtitleTracks}</div>
-                <TrackList
-                  tracks={state.subtitleTracks}
-                  selectedTrack={state.subtitleSelectedTrack}
-                  t={t}
-                  onSelect={(index) => postNativeCommand({ type: 'command', command: 'setSubtitleTrack', index })}
-                />
-              </section>
-
-              <button className="line-button text-button full-width-button" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'openSubtitleFile' })}>
-                <FolderOpen size={15} />
-                <span>{t.addSubtitleFile}</span>
-              </button>
-
-              <section className="subtitle-section">
-                <RangeControl label={t.delay} valueLabel={formatDelay(state.subtitleDelayMs)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.subtitleDelayMs, -5000, 5000), -5000, 5000)}
-                    type="range"
-                    min={-5000}
-                    max={5000}
-                    step={100}
-                    value={clamp(state.subtitleDelayMs, -5000, 5000)}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleDelay', delayMs: Number(event.currentTarget.value) })}
-                  />
-                </RangeControl>
-                <RangeControl label={t.subtitleSize} valueLabel={formatScale(state.subtitleFontScale)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.subtitleFontScale, 0.5, 2), 0.5, 2)}
-                    type="range"
-                    min={0.5}
-                    max={2}
-                    step={0.05}
-                    value={clamp(state.subtitleFontScale, 0.5, 2)}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleFontScale', scale: Number(event.currentTarget.value) })}
-                  />
-                </RangeControl>
-                <RangeControl label={t.horizontalOffset} valueLabel={formatSignedPixels(state.subtitleOffsetX)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.subtitleOffsetX, -200, 200), -200, 200)}
-                    type="range"
-                    min={-200}
-                    max={200}
-                    step={5}
-                    value={clamp(state.subtitleOffsetX, -200, 200)}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleOffset', x: Number(event.currentTarget.value), y: state.subtitleOffsetY })}
-                  />
-                </RangeControl>
-                <RangeControl label={t.verticalOffset} valueLabel={formatSignedPixels(state.subtitleOffsetY)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.subtitleOffsetY, -200, 200), -200, 200)}
-                    type="range"
-                    min={-200}
-                    max={200}
-                    step={5}
-                    value={clamp(state.subtitleOffsetY, -200, 200)}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleOffset', x: state.subtitleOffsetX, y: Number(event.currentTarget.value) })}
-                  />
-                </RangeControl>
-              </section>
-            </div>
-          )}
-
-          {activePanel === 'online' && (
-            <div className="subtitle-page assrt-page">
-              {!state.assrtConfigured || assrtEditingToken ? (
-                <section className="subtitle-section assrt-token-section">
-                  <div className="control-title">{t.assrtToken}</div>
-                  <p>{t.assrtTokenHint}</p>
-                  <input
-                    className="assrt-text-input"
-                    type="password"
-                    value={assrtTokenDraft}
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder={t.assrtToken}
-                    onChange={(event) => setAssrtTokenDraft(event.currentTarget.value)}
-                    onKeyDown={(event) => {
-                      if (event.key === 'Enter') saveAssrtToken()
-                    }}
-                  />
-                  <div className="assrt-inline-actions">
-                    <button className="line-button text-button is-active" type="button" disabled={!assrtTokenDraft.trim()} onClick={saveAssrtToken}>
-                      {t.saveToken}
-                    </button>
-                    {state.assrtConfigured && (
-                      <button className="line-button text-button" type="button" onClick={() => setAssrtEditingToken(false)}>
-                        {t.confirm}
-                      </button>
-                    )}
-                  </div>
-                </section>
-              ) : (
+        <SlidingPages index={tabs.findIndex((tab) => tab.key === activePanel)}>
+          <div className="subtitle-page-scroll">
+            {activePanel === 'subtitles' && (
+              <div className="subtitle-page">
                 <section className="subtitle-section">
-                  <div className="assrt-configured-row">
-                    <span>ASSRT</span>
-                    <div>
-                      <button type="button" onClick={() => setAssrtEditingToken(true)}>{t.changeToken}</button>
-                      <button type="button" onClick={clearAssrtToken}>{t.clearToken}</button>
-                    </div>
-                  </div>
-                  <form className="assrt-search-form" onSubmit={(event) => { event.preventDefault(); searchAssrt() }}>
+                  <div className="control-title">{t.subtitleTracks}</div>
+                  <TrackList
+                    tracks={state.subtitleTracks}
+                    selectedTrack={state.subtitleSelectedTrack}
+                    t={t}
+                    onSelect={(index) => postNativeCommand({ type: 'command', command: 'setSubtitleTrack', index })}
+                  />
+                </section>
+
+                <button className="line-button text-button full-width-button" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'openSubtitleFile' })}>
+                  <FolderOpen size={15} />
+                  <span>{t.addSubtitleFile}</span>
+                </button>
+
+                <section className="subtitle-section">
+                  <RangeControl label={t.delay} valueLabel={formatDelay(state.subtitleDelayMs)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.subtitleDelayMs, -5000, 5000), -5000, 5000)}
+                      type="range"
+                      min={-5000}
+                      max={5000}
+                      step={100}
+                      value={clamp(state.subtitleDelayMs, -5000, 5000)}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleDelay', delayMs: Number(event.currentTarget.value) })}
+                    />
+                  </RangeControl>
+                  <RangeControl label={t.subtitleSize} valueLabel={formatScale(state.subtitleFontScale)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.subtitleFontScale, 0.5, 2), 0.5, 2)}
+                      type="range"
+                      min={0.5}
+                      max={2}
+                      step={0.05}
+                      value={clamp(state.subtitleFontScale, 0.5, 2)}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleFontScale', scale: Number(event.currentTarget.value) })}
+                    />
+                  </RangeControl>
+                  <RangeControl label={t.horizontalOffset} valueLabel={formatSignedPixels(state.subtitleOffsetX)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.subtitleOffsetX, -200, 200), -200, 200)}
+                      type="range"
+                      min={-200}
+                      max={200}
+                      step={5}
+                      value={clamp(state.subtitleOffsetX, -200, 200)}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleOffset', x: Number(event.currentTarget.value), y: state.subtitleOffsetY })}
+                    />
+                  </RangeControl>
+                  <RangeControl label={t.verticalOffset} valueLabel={formatSignedPixels(state.subtitleOffsetY)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.subtitleOffsetY, -200, 200), -200, 200)}
+                      type="range"
+                      min={-200}
+                      max={200}
+                      step={5}
+                      value={clamp(state.subtitleOffsetY, -200, 200)}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setSubtitleOffset', x: state.subtitleOffsetX, y: Number(event.currentTarget.value) })}
+                    />
+                  </RangeControl>
+                </section>
+              </div>
+            )}
+
+            {activePanel === 'online' && (
+              <div className="subtitle-page assrt-page">
+                {!state.assrtConfigured || assrtEditingToken ? (
+                  <section className="subtitle-section assrt-token-section">
+                    <div className="control-title">{t.assrtToken}</div>
+                    <p>{t.assrtTokenHint}</p>
                     <input
                       className="assrt-text-input"
-                      type="search"
-                      value={assrtQuery}
+                      type="password"
+                      value={assrtTokenDraft}
+                      autoComplete="off"
                       spellCheck={false}
-                      placeholder={t.subtitleSearchQuery}
-                      onChange={(event) => setAssrtQuery(event.currentTarget.value)}
+                      placeholder={t.assrtToken}
+                      onChange={(event) => setAssrtTokenDraft(event.currentTarget.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') saveAssrtToken()
+                      }}
                     />
-                    <button className="line-button text-button is-active" type="submit" disabled={!state.hasMedia || assrtQuery.trim().length < 3 || assrtSearching}>
-                      <Search size={14} />
-                      <span>{assrtSearching ? t.searchingSubtitles : t.searchSubtitles}</span>
-                    </button>
-                  </form>
-                  <small className="assrt-hint">{t.subtitleSearchHint}</small>
-                </section>
-              )}
-
-              {assrtError && <div className="assrt-notice is-error" role="alert">{assrtError}</div>}
-              {(assrtTokenSaved || assrtLoadedFile) && <div className="assrt-notice is-success">{assrtTokenSaved ? t.assrtTokenSaved : `${t.subtitleLoaded}: ${assrtLoadedFile}`}</div>}
-              {state.assrtConfigured && !assrtEditingToken && !assrtSearching && assrtSearchRequestRef.current && !assrtItems.length && !assrtError && (
-                <div className="assrt-empty">{t.subtitleNoResults}</div>
-              )}
-              {assrtSearching && <div className="assrt-empty">{t.searchingSubtitles}</div>}
-              {assrtItems.length > 0 && (
-                <section className="assrt-results" aria-label={t.onlineSubtitles}>
-                  {assrtItems.map((item) => (
-                    <button
-                      className="assrt-result"
-                      type="button"
-                      key={item.id}
-                      disabled={assrtDownloadingId !== undefined}
-                      title={t.subtitleDownload}
-                      onClick={() => downloadAssrt(item)}
-                    >
-                      <span>{item.name}</span>
-                      {item.videoName && <small>{item.videoName}</small>}
-                      <em>{assrtCandidateDetail(item)}</em>
-                      <strong><Download size={13} />{assrtDownloadingId === item.id ? t.subtitleDownloading : t.subtitleDownload}</strong>
-                    </button>
-                  ))}
-                </section>
-              )}
-            </div>
-          )}
-
-          {activePanel === 'audio' && (
-            <div className="subtitle-page">
-              <section className="subtitle-section">
-                <button
-                  className={`menu-action-row audio-passthrough-toggle ${state.audioPassthroughRequested ? 'is-selected' : ''}`}
-                  type="button"
-                  disabled={!state.hasAudio}
-                  onClick={() => postNativeCommand({
-                    type: 'command',
-                    command: 'setCurrentAudioPassthrough',
-                    enabled: !state.audioPassthroughRequested
-                  })}
-                >
-                  <span>{t.audioPassthrough}</span>
-                  <strong>{state.audioPassthroughRequested ? t.on : t.off}</strong>
-                </button>
-                <small className={`audio-passthrough-status ${state.audioPassthroughActive ? 'is-active' : ''}`}>
-                  {audioPassthroughStatus(state, t)}
-                </small>
-              </section>
-
-              <section className="subtitle-section">
-                <div className="control-title">{t.audioTracks}</div>
-                <TrackList
-                  tracks={state.audioTracks}
-                  selectedTrack={state.audioSelectedTrack}
-                  t={t}
-                  onSelect={(index) => postNativeCommand({ type: 'command', command: 'setAudioTrack', index })}
-                />
-              </section>
-
-              <section className="subtitle-section">
-                <RangeControl label={t.volume} valueLabel={formatPercent(state.volume * 100)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.volume * 100, 0, 100), 0, 100)}
-                    type="range"
-                    min={0}
-                    max={100}
-                    step={1}
-                    value={clamp(Math.round(state.volume * 100), 0, 100)}
-                    disabled={state.audioPassthroughActive}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setVolume', volume: Number(event.currentTarget.value) / 100 })}
-                  />
-                </RangeControl>
-                {state.audioPassthroughActive && (
-                  <small className="audio-passthrough-status is-active">{t.audioPassthroughVolume}</small>
+                    <div className="assrt-inline-actions">
+                      <button className="line-button text-button is-active" type="button" disabled={!assrtTokenDraft.trim()} onClick={saveAssrtToken}>
+                        {t.saveToken}
+                      </button>
+                      {state.assrtConfigured && (
+                        <button className="line-button text-button" type="button" onClick={() => setAssrtEditingToken(false)}>
+                          {t.confirm}
+                        </button>
+                      )}
+                    </div>
+                  </section>
+                ) : (
+                  <section className="subtitle-section">
+                    <div className="assrt-configured-row">
+                      <span>ASSRT</span>
+                      <div>
+                        <button type="button" onClick={() => setAssrtEditingToken(true)}>{t.changeToken}</button>
+                        <button type="button" onClick={clearAssrtToken}>{t.clearToken}</button>
+                      </div>
+                    </div>
+                    <form className="assrt-search-form" onSubmit={(event) => { event.preventDefault(); searchAssrt() }}>
+                      <input
+                        className="assrt-text-input"
+                        type="search"
+                        value={assrtQuery}
+                        spellCheck={false}
+                        placeholder={t.subtitleSearchQuery}
+                        onChange={(event) => setAssrtQuery(event.currentTarget.value)}
+                      />
+                      <button className="line-button text-button is-active" type="submit" disabled={!state.hasMedia || assrtQuery.trim().length < 3 || assrtSearching}>
+                        <Search size={14} />
+                        <span>{assrtSearching ? t.searchingSubtitles : t.searchSubtitles}</span>
+                      </button>
+                    </form>
+                    <small className="assrt-hint">{t.subtitleSearchHint}</small>
+                  </section>
                 )}
-              </section>
-            </div>
-          )}
 
-          {activePanel === 'danmaku' && (
-            <div className="subtitle-page">
-              <section className="subtitle-section">
-                <button
-                  className={`menu-action-row ${state.danmakuEnabled ? 'is-selected' : ''}`}
-                  type="button"
-                  onClick={() => postNativeCommand({ type: 'command', command: 'toggleDanmakuEnabled' })}
-                >
-                  <span>{t.enableDanmaku}</span>
-                  <strong>{state.danmakuEnabled ? t.on : t.off}</strong>
-                </button>
-                <button className="menu-action-row" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'cycleDanmakuMode' })}>
-                  <span>{t.displayMode}</span>
-                  <strong>{danmakuModeLabel(state.danmakuMode, t)}</strong>
-                </button>
-              </section>
+                {assrtError && <div className="assrt-notice is-error" role="alert">{assrtError}</div>}
+                {(assrtTokenSaved || assrtLoadedFile) && <div className="assrt-notice is-success">{assrtTokenSaved ? t.assrtTokenSaved : `${t.subtitleLoaded}: ${assrtLoadedFile}`}</div>}
+                {state.assrtConfigured && !assrtEditingToken && !assrtSearching && assrtSearchRequestRef.current && !assrtItems.length && !assrtError && (
+                  <div className="assrt-empty">{t.subtitleNoResults}</div>
+                )}
+                {assrtSearching && <div className="assrt-empty">{t.searchingSubtitles}</div>}
+                {assrtItems.length > 0 && (
+                  <section className="assrt-results" aria-label={t.onlineSubtitles}>
+                    {assrtItems.map((item) => (
+                      <button
+                        className="assrt-result"
+                        type="button"
+                        key={item.id}
+                        disabled={assrtDownloadingId !== undefined}
+                        title={t.subtitleDownload}
+                        onClick={() => downloadAssrt(item)}
+                      >
+                        <span>{item.name}</span>
+                        {item.videoName && <small>{item.videoName}</small>}
+                        <em>{assrtCandidateDetail(item)}</em>
+                        <strong><Download size={13} />{assrtDownloadingId === item.id ? t.subtitleDownloading : t.subtitleDownload}</strong>
+                      </button>
+                    ))}
+                  </section>
+                )}
+              </div>
+            )}
 
-              <section className="subtitle-section">
-                <RangeControl label={t.opacity} valueLabel={formatPercent(state.danmakuOpacityPercent)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.danmakuOpacityPercent, 20, 100), 20, 100)}
-                    type="range"
-                    min={20}
-                    max={100}
-                    step={5}
-                    value={clamp(state.danmakuOpacityPercent, 20, 100)}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setDanmakuOpacity', opacityPercent: Number(event.currentTarget.value) })}
+            {activePanel === 'audio' && (
+              <div className="subtitle-page">
+                <section className="subtitle-section">
+                  <button
+                    className={`menu-action-row audio-passthrough-toggle ${state.audioPassthroughRequested ? 'is-selected' : ''}`}
+                    type="button"
+                    disabled={!state.hasAudio}
+                    onClick={() => postNativeCommand({
+                      type: 'command',
+                      command: 'setCurrentAudioPassthrough',
+                      enabled: !state.audioPassthroughRequested
+                    })}
+                  >
+                    <span>{t.audioPassthrough}</span>
+                    <strong>{state.audioPassthroughRequested ? t.on : t.off}</strong>
+                  </button>
+                  <AnimatePresence initial={false}>
+                    {state.audioPassthroughRequested && (
+                      <m.small {...reveal} className={`audio-passthrough-status ${state.audioPassthroughActive ? 'is-active' : ''}`}>
+                        {audioPassthroughStatus(state, t)}
+                      </m.small>
+                    )}
+                  </AnimatePresence>
+                </section>
+
+                <section className="subtitle-section">
+                  <div className="control-title">{t.audioTracks}</div>
+                  <TrackList
+                    tracks={state.audioTracks}
+                    selectedTrack={state.audioSelectedTrack}
+                    t={t}
+                    onSelect={(index) => postNativeCommand({ type: 'command', command: 'setAudioTrack', index })}
                   />
-                </RangeControl>
-                <RangeControl label={t.speed} valueLabel={formatPercent(state.danmakuSpeedPercent)}>
-                  <input
-                    className="simple-range"
-                    style={rangeStyle(clamp(state.danmakuSpeedPercent, 50, 200), 50, 200)}
-                    type="range"
-                    min={50}
-                    max={200}
-                    step={10}
-                    value={clamp(state.danmakuSpeedPercent, 50, 200)}
-                    onChange={(event) => postNativeCommand({ type: 'command', command: 'setDanmakuSpeed', speedPercent: Number(event.currentTarget.value) })}
-                  />
-                </RangeControl>
-              </section>
+                </section>
 
-              <button className="line-button text-button full-width-button subtitle-file-button" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'openDanmakuFile' })}>
-                <FolderOpen size={15} />
-                <span>{t.addDanmakuFile}</span>
-                <small>{state.danmakuPath ? compactPath(state.danmakuPath, t.none) : t.fileTypes}</small>
-              </button>
-            </div>
-          )}
-        </div>
+                <section className="subtitle-section">
+                  <RangeControl label={t.volume} valueLabel={formatPercent(state.volume * 100)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.volume * 100, 0, 100), 0, 100)}
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={clamp(Math.round(state.volume * 100), 0, 100)}
+                      disabled={state.audioPassthroughActive}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setVolume', volume: Number(event.currentTarget.value) / 100 })}
+                    />
+                  </RangeControl>
+                  {state.audioPassthroughActive && (
+                    <small className="audio-passthrough-status is-active">{t.audioPassthroughVolume}</small>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {activePanel === 'danmaku' && (
+              <div className="subtitle-page">
+                <section className="subtitle-section">
+                  <button
+                    className={`menu-action-row ${state.danmakuEnabled ? 'is-selected' : ''}`}
+                    type="button"
+                    onClick={() => postNativeCommand({ type: 'command', command: 'toggleDanmakuEnabled' })}
+                  >
+                    <span>{t.enableDanmaku}</span>
+                    <strong>{state.danmakuEnabled ? t.on : t.off}</strong>
+                  </button>
+                  <button className="menu-action-row" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'cycleDanmakuMode' })}>
+                    <span>{t.displayMode}</span>
+                    <strong>{danmakuModeLabel(state.danmakuMode, t)}</strong>
+                  </button>
+                </section>
+
+                <section className="subtitle-section">
+                  <RangeControl label={t.opacity} valueLabel={formatPercent(state.danmakuOpacityPercent)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.danmakuOpacityPercent, 20, 100), 20, 100)}
+                      type="range"
+                      min={20}
+                      max={100}
+                      step={5}
+                      value={clamp(state.danmakuOpacityPercent, 20, 100)}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setDanmakuOpacity', opacityPercent: Number(event.currentTarget.value) })}
+                    />
+                  </RangeControl>
+                  <RangeControl label={t.speed} valueLabel={formatPercent(state.danmakuSpeedPercent)}>
+                    <input
+                      className="simple-range"
+                      style={rangeStyle(clamp(state.danmakuSpeedPercent, 50, 200), 50, 200)}
+                      type="range"
+                      min={50}
+                      max={200}
+                      step={10}
+                      value={clamp(state.danmakuSpeedPercent, 50, 200)}
+                      onChange={(event) => postNativeCommand({ type: 'command', command: 'setDanmakuSpeed', speedPercent: Number(event.currentTarget.value) })}
+                    />
+                  </RangeControl>
+                </section>
+
+                <button className="line-button text-button full-width-button subtitle-file-button" type="button" onClick={() => postNativeCommand({ type: 'command', command: 'openDanmakuFile' })}>
+                  <FolderOpen size={15} />
+                  <span>{t.addDanmakuFile}</span>
+                  <small>{state.danmakuPath ? compactPath(state.danmakuPath, t.none) : t.fileTypes}</small>
+                </button>
+              </div>
+            )}
+          </div>
+        </SlidingPages>
         <div className="subtitle-footer" aria-hidden="true" />
       </div>
     </div>
   )
 }
 
+type PlayerStore = ReturnType<typeof createPlayerStore>
+
+function PlaybackReporting({ store }: { store: PlayerStore }) {
+  const state = useSyncExternalStore(store.subscribe, store.current)
+  useEmbyPlaybackReporting(state)
+  useLocalPlaybackReporting(state)
+  return null
+}
+
 function Transport({
-  state,
+  store,
   t,
+  controls,
   transportRef,
   subtitleButtonRef,
-  subtitleVisualActive,
   onSubtitleMenu
 }: {
-  state: PlayerState
+  store: PlayerStore
   t: Copy
   transportRef: Ref<HTMLElement>
+  controls: QueueControls
   subtitleButtonRef: Ref<HTMLButtonElement>
-  subtitleVisualActive: boolean
   onSubtitleMenu: () => void
 }): JSX.Element {
+  const state = useSyncExternalStore(store.subscribe, store.current)
   const [volumeHover, setVolumeHover] = useState(false)
   const [volumeDragging, setVolumeDragging] = useState(false)
   const [progressDragging, setProgressDragging] = useState(false)
@@ -2275,6 +2349,8 @@ function Transport({
     ? Math.round((state.durationMs * displayProgress) / 1000)
     : state.positionMs
   const playing = state.playbackState === 'Playing'
+  const { queue, busy, select } = controls
+  const canSkip = Boolean(queue && queue.current >= 0 && !state.fullscreen)
   const hdrButtonLabel = state.dolbyVisionMedia ? t.dolbyVision : t.hdr
   const volumePercent = Math.round(state.volume * 100)
   const showVolumePercent = volumeHover || volumeDragging
@@ -2300,17 +2376,14 @@ function Transport({
 
   return (
     <footer ref={transportRef} className="transport line-panel">
-      <div className="time-row">
-        <span>{formatTime(displayPositionMs)}</span>
-        <span>{formatTime(state.durationMs)}</span>
-      </div>
-      <div className="progress-control" style={progressStyle}>
+      <div className={`progress-control ${progressDragging ? 'is-dragging' : ''}`} style={progressStyle}>
         <div className="progress-track" aria-hidden="true">
           <span className="progress-buffered" />
           <span className="progress-played" />
         </div>
         <input
           className="progress-slider"
+          aria-label={state.uiLanguage === 'zh' ? '播放进度' : 'Seek'}
           type="range"
           min={0}
           max={1000}
@@ -2358,19 +2431,30 @@ function Transport({
         />
       </div>
       <div className="transport-row">
-        <div className="transport-left">
+        <div className="transport-center">
+          <OptionalControl visible={canSkip}>
+            <IconButton label={state.uiLanguage === 'zh' ? '上一集' : 'Previous episode'} disabled={busy || !queue || queue.current <= 0} onClick={() => queue && select(queue.current - 1)}>
+              <SkipBack size={18} fill="currentColor" />
+            </IconButton>
+          </OptionalControl>
           <IconButton label={t.back10} disabled={!state.hasMedia} onClick={() => postNativeCommand({ type: 'command', command: 'back' })}>
             <img className="seek-ten-icon" src={back10IconUrl} alt="" draggable={false} />
           </IconButton>
           <IconButton label={playing ? t.pause : t.play} primary disabled={!state.hasMedia} onClick={() => postNativeCommand({ type: 'command', command: 'playPause' })}>
-            {playing ? <Pause size={22} fill="currentColor" /> : <Play size={22} fill="currentColor" />}
+            <span className={`play-symbol ${playing ? 'is-playing' : ''}`}>
+              <Play size={22} fill="currentColor" /><Pause size={21} fill="currentColor" />
+            </span>
           </IconButton>
           <IconButton label={t.forward10} disabled={!state.hasMedia} onClick={() => postNativeCommand({ type: 'command', command: 'forward' })}>
             <img className="seek-ten-icon" src={forward10IconUrl} alt="" draggable={false} />
           </IconButton>
-          <IconButton label={t.stop} disabled={!state.hasMedia} onClick={() => postNativeCommand({ type: 'command', command: 'stop' })}>
-            <Square size={17} fill="currentColor" />
-          </IconButton>
+          <OptionalControl visible={canSkip}>
+            <IconButton label={state.uiLanguage === 'zh' ? '下一集' : 'Next episode'} disabled={busy || !queue || queue.current >= queue.episodes.length - 1} onClick={() => queue && select(queue.current + 1)}>
+              <SkipForward size={18} fill="currentColor" />
+            </IconButton>
+          </OptionalControl>
+        </div>
+        <div className="transport-left">
           <div
             className={`volume-control ${showVolumePercent ? 'is-active' : ''}`}
             onPointerEnter={() => setVolumeHover(true)}
@@ -2399,10 +2483,17 @@ function Transport({
               />
             </div>
           </div>
+          <div className="time-row">
+            <span>{formatTime(displayPositionMs)}</span>
+            <span>{formatTime(state.durationMs)}</span>
+          </div>
         </div>
 
         <div className="transport-right">
-          {state.hdrAvailable && (
+          <IconButton label={t.stop} disabled={!state.hasMedia} onClick={() => postNativeCommand({ type: 'command', command: 'stop' })}>
+            <Square size={14} fill="currentColor" />
+          </IconButton>
+          <OptionalControl visible={state.hdrAvailable}>
             <button
               className={`line-button label-button ${state.hdrOutput ? 'is-active' : ''}`}
               type="button"
@@ -2412,16 +2503,14 @@ function Transport({
             >
               {hdrButtonLabel}
             </button>
-          )}
+          </OptionalControl>
           <IconButton label={t.subtitles} subtitleToggle buttonRef={subtitleButtonRef} onClick={onSubtitleMenu}>
-            {state.fullscreen && !subtitleVisualActive ? (
-              <Captions size={18} />
-            ) : (
-              <span className="subtitle-button-icon-space" aria-hidden="true" />
-            )}
+            <span className="subtitle-button-icon-space" aria-hidden="true" />
           </IconButton>
           <IconButton label={state.fullscreen ? t.exitFullscreen : t.fullscreen} onClick={() => postNativeCommand({ type: 'command', command: 'toggleFullscreen' })}>
-            {state.fullscreen ? <Minimize2 size={18} /> : <Maximize2 size={18} />}
+            <span className={`play-symbol ${state.fullscreen ? 'is-playing' : ''}`}>
+              <Maximize2 size={18} /><Minimize2 size={18} />
+            </span>
           </IconButton>
         </div>
       </div>
@@ -2430,7 +2519,16 @@ function Transport({
 }
 
 export default function App(): JSX.Element {
-  const [state, setState] = useState<PlayerState>(EMPTY_STATE)
+  const [store] = useState(createPlayerStore)
+  const state = useSyncExternalStore(store.subscribe, store.panels)
+  const controls = usePlaybackQueue(state.mediaPath)
+  const [queueOpen, setQueueOpen] = useState(false)
+  const [infoOpen, setInfoOpen] = useState(false)
+  const showQueue = queueOpen && state.sidebarCollapsed && Boolean(controls.queue?.episodes.length)
+  const collapsed = state.sidebarCollapsed && !showQueue
+  useEffect(() => {
+    if (!state.sidebarCollapsed) setQueueOpen(false)
+  }, [state.sidebarCollapsed])
   const [language, setLanguage] = useState<UiLanguage>(() => getInitialLanguage())
   const [subtitlePopoverMounted, setSubtitlePopoverMounted] = useState(false)
   const [subtitlePopoverOpen, setSubtitlePopoverOpen] = useState(false)
@@ -2438,31 +2536,38 @@ export default function App(): JSX.Element {
   const [subtitleAnchorReady, setSubtitleAnchorReady] = useState(false)
   const transportRef = useRef<HTMLElement | null>(null)
   const subtitleButtonRef = useRef<HTMLButtonElement | null>(null)
+  const lastSubtitleGeometry = useRef('')
   const lastFullscreenTransportRevealAt = useRef(0)
   const t = copy[language]
   const subtitleVisualActive = subtitlePopoverMounted || subtitlePopoverOpen || state.subtitleMenuOpen
-  useEmbyPlaybackReporting(state)
-  useLocalPlaybackReporting(state)
-
   const captureSubtitleAnchor = useCallback((): RectSnapshot => {
     const element = subtitleButtonRef.current
     const anchor = rectSnapshotFromElement(element)
-    setSubtitleAnchor(anchor)
+    const transport = transportRef.current
+    if (state.fullscreen && element && transport) {
+      // The floating icon already follows the transport's slide transition in CSS.
+      anchor.top += transport.offsetTop - transport.getBoundingClientRect().top
+    }
+    setSubtitleAnchor((prev) => prev.left === anchor.left && prev.top === anchor.top &&
+      prev.width === anchor.width && prev.height === anchor.height ? prev : anchor)
     setSubtitleAnchorReady(Boolean(element))
     return anchor
-  }, [])
+  }, [state.fullscreen])
 
   const syncSubtitleAnchor = useCallback((): void => {
     const anchor = captureSubtitleAnchor()
-    if (subtitleButtonRef.current) {
+    const key = [anchor.left, anchor.top, anchor.width, anchor.height, window.innerWidth, window.innerHeight,
+      window.devicePixelRatio, state.fullscreen].join(',')
+    if (subtitleButtonRef.current && key !== lastSubtitleGeometry.current) {
+      lastSubtitleGeometry.current = key
       postSubtitleGeometry(anchor)
     }
-  }, [captureSubtitleAnchor])
+  }, [captureSubtitleAnchor, state.fullscreen])
 
   useEffect(() => {
     applyAppearanceSettings()
-    return subscribeNativeState(setState)
-  }, [])
+    return store.connect()
+  }, [store])
 
   useEffect(() => {
     // The library window relays pending Emby playback reports through native
@@ -2515,20 +2620,13 @@ export default function App(): JSX.Element {
 
   useLayoutEffect(() => {
     syncSubtitleAnchor()
-  }, [state.fullscreen, state.fullscreenTransportVisible, state.sidebarCollapsed, subtitleVisualActive, syncSubtitleAnchor])
-
-  useEffect(() => {
-    const firstFrame = window.requestAnimationFrame(syncSubtitleAnchor)
-    const secondFrame = window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(syncSubtitleAnchor)
-    })
-    const settleTimer = window.setTimeout(syncSubtitleAnchor, 280)
-    return () => {
-      window.cancelAnimationFrame(firstFrame)
-      window.cancelAnimationFrame(secondFrame)
-      window.clearTimeout(settleTimer)
-    }
-  }, [state.fullscreen, state.fullscreenTransportVisible, state.sidebarCollapsed, subtitleVisualActive, syncSubtitleAnchor])
+    const stage = document.querySelector('.video-stage')
+    if (!stage) return
+    // The info dock changes the transport's position, not its size.
+    const observer = new ResizeObserver(syncSubtitleAnchor)
+    observer.observe(stage)
+    return () => observer.disconnect()
+  }, [state.fullscreen, state.fullscreenTransportVisible, state.hdrAvailable, subtitleVisualActive, syncSubtitleAnchor])
 
   useEffect(() => {
     const updateTransportGeometry = (): void => {
@@ -2597,29 +2695,9 @@ export default function App(): JSX.Element {
   }
 
   return (
-    <div className={`player-window ${state.customTitleBar && !state.fullscreen ? 'has-custom-titlebar' : ''}`}>
-      {state.customTitleBar && !state.fullscreen ? <header
-        className="player-window-titlebar"
-        onPointerDown={(event) => {
-          if (event.button === 0 && event.target === event.currentTarget) {
-            postNativeCommand({ type: 'command', command: 'beginWindowDrag' })
-          }
-        }}
-        onDoubleClick={(event) => {
-          if (event.target === event.currentTarget) {
-            postNativeCommand({ type: 'command', command: 'toggleMaximizeWindow' })
-          }
-        }}
-      >
-        <span>Anvil Player</span>
-        <div className="player-window-controls">
-          <button type="button" aria-label="最小化" onClick={() => { postNativeCommand({ type: 'command', command: 'minimizeWindow' }) }}><i className="is-minimize" /></button>
-          <button type="button" aria-label="最大化或还原" onClick={() => { postNativeCommand({ type: 'command', command: 'toggleMaximizeWindow' }) }}><i className="is-maximize" /></button>
-          <button className="is-close" type="button" aria-label="关闭" onClick={() => { postNativeCommand({ type: 'command', command: 'closeWindow' }) }}><X size={15} /></button>
-        </div>
-      </header> : null}
+    <div className={`player-window${state.switchingFullscreen ? ' switching-fullscreen' : ''}`}>
       <div
-        className={`app-shell ${state.sidebarCollapsed ? 'inspector-collapsed' : ''} ${state.fullscreen ? 'is-fullscreen' : ''} ${state.fullscreenTransportVisible ? 'fullscreen-transport-visible' : ''}`}
+        className={`app-shell ${collapsed ? 'inspector-collapsed' : ''} ${state.fullscreen ? 'is-fullscreen' : ''} ${state.fullscreenTransportVisible ? 'fullscreen-transport-visible' : ''} ${infoOpen ? 'info-open' : ''}`}
       onPointerMoveCapture={revealFullscreenTransport}
       onPointerDownCapture={(event) => {
         if (!state.subtitleMenuOpen && !subtitlePopoverOpen) return
@@ -2629,15 +2707,31 @@ export default function App(): JSX.Element {
         hideSubtitleMenu()
       }}
     >
-      <TopBar state={state} t={t} />
+      <TopBar state={state} t={t} controls={controls} showQueue={showQueue} showInfo={infoOpen}
+        toggleInfo={() => setInfoOpen((open) => !open)}
+        toggleQueue={() => {
+          if (!state.sidebarCollapsed) postNativeCommand({ type: 'command', command: 'toggleSidebar' })
+          setQueueOpen(!showQueue)
+        }} />
       <section className="content-grid">
         <VideoStage state={state} t={t} />
-        <Inspector state={state} t={t} />
+        <div className="side-rail" ref={(node) => { if (node) node.inert = collapsed }} aria-hidden={collapsed}>
+          <AnimatePresence mode="wait" initial={false}>
+            {showQueue ? (
+              <m.div className="side-page" key="episodes" {...fade}>
+                <EpisodePanel controls={controls} zh={language === 'zh'} close={() => setQueueOpen(false)} />
+              </m.div>
+            ) : !state.sidebarCollapsed ? (
+              <m.div className="side-page" key="inspector" {...fade}><Inspector state={state} t={t} /></m.div>
+            ) : null}
+          </AnimatePresence>
+        </div>
       </section>
       {subtitlePopoverMounted && <SubtitlePopover state={state} t={t} open={subtitlePopoverOpen} anchor={subtitleAnchor} />}
+      <AnimatePresence>
       {state.fullscreen && state.refreshRateSyncUnavailable && (
-        <div className="refresh-rate-dialog-backdrop" role="presentation">
-          <section className="refresh-rate-dialog line-panel" role="alertdialog" aria-modal="true" aria-labelledby="refresh-rate-dialog-title" aria-describedby="refresh-rate-dialog-body">
+        <m.div {...fade} className="refresh-rate-dialog-backdrop" role="presentation">
+          <m.section {...reveal} className="refresh-rate-dialog line-panel" role="alertdialog" aria-modal="true" aria-labelledby="refresh-rate-dialog-title" aria-describedby="refresh-rate-dialog-body">
             <AlertTriangle size={24} aria-hidden="true" />
             <div>
               <h2 id="refresh-rate-dialog-title">{t.refreshRateUnavailableTitle}</h2>
@@ -2648,10 +2742,11 @@ export default function App(): JSX.Element {
                 {t.confirm}
               </button>
             </div>
-          </section>
-        </div>
+          </m.section>
+        </m.div>
       )}
-      {subtitleAnchorReady && (!state.fullscreen || subtitleVisualActive) && (
+      </AnimatePresence>
+      {subtitleAnchorReady && (
         <button
           className="subtitle-top-icon"
           type="button"
@@ -2670,13 +2765,15 @@ export default function App(): JSX.Element {
         </button>
       )}
       <Transport
-        state={state}
+        store={store}
         t={t}
+        controls={controls}
         transportRef={transportRef}
         subtitleButtonRef={subtitleButtonRef}
-        subtitleVisualActive={subtitleVisualActive}
         onSubtitleMenu={toggleSubtitleMenu}
       />
+      <PlaybackReporting store={store} />
+      <div className="info-dock" aria-hidden={!infoOpen}><PlaybackInfo state={state} /></div>
       </div>
     </div>
   )

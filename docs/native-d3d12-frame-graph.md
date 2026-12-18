@@ -10,16 +10,31 @@ older D3D11 handoff and phase-one documents are historical records only.
 - Decode, preprocess compute, ML compute, graphics, and copy work use queues
   from that device. Preprocess and ML have separate compute queues so a long
   inference cannot delay an original decoded frame that is ready to present.
-- Normal playback never creates a shared NT handle, cross-API fence, staging
+- Ordinary D3D12VA playback never creates a shared NT handle, cross-API fence, staging
   video texture, CPU pixel buffer, or dynamic video upload. The packaged
   libplacebo DV bridge is the sole D3D11On12 exception and
   still shares the original D3D12 device, queue, resources, and fences.
-- Every resource handoff carries a producing fence/value. Queue waits are GPU
-  waits; the CPU scheduler never waits for inference.
+- Hardware frame copies share a decoded-surface lease. The render thread
+  stores the last graphics and preprocess fence points on that lease. They
+  retire with the AVFrame, including when the scheduler skips a frame.
+  Unfinished cross-queue work uses GPU waits. Same-queue predecessors and
+  completed producers need no additional wait packet.
+- Color settings enter the render thread through the command mailbox. A
+  frame uses a consistent snapshot for output selection and shader constants.
+- The scheduler publishes an immutable frame before notifying the window.
+  Acknowledging the message and acquiring that snapshot never requires the
+  decode queue lock. Subtitle changes replace the snapshot and readers
+  reject frames from a previous timeline.
+- The scheduler waits for the next presentation deadline using a local
+  high-resolution timer when available. Playback controls and arrivals to an
+  empty queue wake it immediately. Audio-driven waits are capped at 10 ms.
 - Seek increments the frame-graph epoch. Old work completes naturally and is
   recycled after its fence, but cannot be presented.
 
 ## Decode-to-present path
+
+With interpolation off, the graphics shader samples D3D12VA surfaces directly.
+The path through the compute queues below is for interpolation.
 
 ```text
 FFmpeg demux -> D3D12VA NV12/P010 surface
@@ -52,6 +67,27 @@ dropped before the right endpoint; they are never presented out of order.
 Admission is bounded to two outstanding model jobs. When the executor is full,
 the renderer retains only the newest source endpoint and does not submit more
 preprocess work, protecting the original-frame path from queue starvation.
+
+## Software frames and sampling
+
+For ordinary software decoding without interpolation, supported uncropped
+YUV420P, YUV420P10LE, NV12 and P010LE frames keep their FFmpeg buffers until
+presentation. The renderer validates the signed input strides and writes
+directly to the mapped upload footprints. Planar U/V interleaving and the
+10-bit shift happen during this write. A skipped frame costs no conversion.
+The back-buffer fence protects reuse. A weak reference identifies redraws
+of the same frame without keeping a decoder buffer alive.
+
+Queue accounting includes FFmpeg padding. A single oversized 8K handoff can
+borrow the unused enhancement allocation when EL decoding is disabled.
+Unsupported layouts and software interpolation retain the RGB compatibility
+path. Single-layer DV can use the decoder's libplacebo reference path.
+
+Original frames and interpolation inputs share the YUV shader in
+`yuv_sampling.h`. It decodes P010 as 10-bit codes in the upper bits of a
+16-bit UNORM resource, honors signaled 4:2:0 siting and clamps filtering to
+the visible crop. Reductions above 2:1 use four bilinear luma samples. The
+Dolby Vision RPU reconstruction code keeps its separate sampling rules.
 
 ## Model executors
 
@@ -114,7 +150,7 @@ Use `ANVIL_LIBPLACEBO_DLL` to test another API-compatible DLL explicitly.
 
 ## Overlay lifetime
 
-Subtitle and UI bitmaps are the only CPU-authored pixels in the native path.
+Subtitle and UI bitmaps are CPU-authored in the native path.
 Each swap-chain buffer owns persistent overlay textures and persistently mapped
 upload buffers. Pixels are uploaded only when the bitmap serial/identity or
 dimensions change; unchanged subtitles and UI are sampled without resource

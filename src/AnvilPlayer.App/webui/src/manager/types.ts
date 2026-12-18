@@ -119,6 +119,7 @@ export interface MediaItem {
   missingSince?: number
   mediaSourceId?: string
   providerItemId?: string
+  seriesId?: string
   versionLabel?: string
   collectionDissolved?: boolean
   trailerUrl?: string
@@ -140,6 +141,7 @@ export interface LibraryHomeCard {
 export interface LibraryHomeSection {
   id: string
   sourceId: string
+  libraryViewId?: string
   title: string
   layout: 'landscape' | 'poster'
   cards: LibraryHomeCard[]
