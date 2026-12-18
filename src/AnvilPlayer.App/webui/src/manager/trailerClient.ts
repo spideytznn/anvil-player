@@ -118,7 +118,8 @@ export function trailerUrlMatchesSource(url: string, source: TrailerSource): boo
     const host = new URL(url).hostname.toLocaleLowerCase()
     return source === 'bilibili'
       ? host === 'bilibili.com' || host.endsWith('.bilibili.com') || host === 'b23.tv'
-      : host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com')
+      : host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com') ||
+        host === 'youtube-nocookie.com' || host === 'www.youtube-nocookie.com'
   } catch {
     return false
   }

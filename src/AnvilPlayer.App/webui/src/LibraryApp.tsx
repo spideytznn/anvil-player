@@ -93,7 +93,7 @@ import { loadSmbCredentials, removeSmbCredentials, saveSmbCredentials } from './
 import type { EpisodeItem, LibraryHomeSection, LibrarySource, LibraryView, MediaFilterKey, MediaItem, NavKey, PersonCredit, SortKey, SortOrder, SourceKind } from './manager/types'
 import { postNativeCommand, subscribeNativeMessages, type LocalFolderPickResult, type LocalFolderScanCompleted, type LocalFolderScanFailed } from './nativeBridge'
 import { createPlaybackQueue } from './library/playbackQueue'
-import { AnimatePresence, m } from 'motion/react'
+import { AnimatePresence, m, useIsPresent } from 'motion/react'
 import { fade, fluid, reveal } from './motion'
 import { SlidingPages } from './SlidingPages'
 import {
@@ -843,23 +843,34 @@ function loadYouTubeApi(): Promise<YouTubeApi> {
   const attempt = new Promise<YouTubeApi>((resolve, reject) => {
     const previousReady = window.onYouTubeIframeAPIReady
     window.onYouTubeIframeAPIReady = () => {
+      window.clearTimeout(timeout)
+      window.onYouTubeIframeAPIReady = previousReady
       previousReady?.()
       if (window.YT?.Player) resolve(window.YT)
-      else reject(new Error('YouTube player API unavailable'))
+      else {
+        script?.remove()
+        reject(new Error('YouTube player API unavailable'))
+      }
     }
     let script = document.querySelector<HTMLScriptElement>('script[data-anvil-youtube-api]')
+    const timeout = window.setTimeout(() => {
+      window.onYouTubeIframeAPIReady = previousReady
+      script?.remove()
+      reject(new Error('YouTube player API timed out'))
+    }, 12000)
     if (!script) {
       script = document.createElement('script')
       script.src = 'https://www.youtube.com/iframe_api'
       script.async = true
       script.dataset.anvilYoutubeApi = 'true'
       script.onerror = () => {
+        window.clearTimeout(timeout)
+        window.onYouTubeIframeAPIReady = previousReady
         script?.remove()
         reject(new Error('YouTube player API failed to load'))
       }
       document.head.appendChild(script)
     }
-    window.setTimeout(() => reject(new Error('YouTube player API timed out')), 12000)
   })
   youtubeApiPromise = attempt.catch((error) => {
     youtubeApiPromise = undefined
@@ -884,19 +895,22 @@ function YouTubeTrailer(props: {
 
   useEffect(() => {
     let disposed = false
-    let playerReady = false
     let playbackHasStarted = false
+    let failed = false
+    let retriedMuted = false
     let player: YouTubePlayerInstance | undefined
     const reactHost = playerHostRef.current
     const videoId = props.videoId
-    const timeout = window.setTimeout(() => {
-      if (!disposed && !playerReady) {
-        postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer youtube ready timeout id=${videoId}` })
-        latestPropsRef.current.onError()
-      }
-    }, 15000)
+    function fail(): void {
+      if (disposed || failed) return
+      failed = true
+      window.clearTimeout(timeout)
+      latestPropsRef.current.onError()
+    }
+    // A ready iframe can remain stuck without ever reporting PLAYING.
+    let timeout = window.setTimeout(fail, 15000)
     void loadYouTubeApi().then((api) => {
-      if (disposed || !reactHost) return
+      if (disposed || failed || !reactHost) return
       const playerFrame = document.createElement('iframe')
       const origin = encodeURIComponent(window.location.origin)
       playerFrame.src = `https://www.youtube.com/embed/${encodeURIComponent(videoId)}?autoplay=1&playsinline=1&rel=0&controls=0&disablekb=1&fs=0&iv_load_policy=3&enablejsapi=1&origin=${origin}`
@@ -910,9 +924,9 @@ function YouTubeTrailer(props: {
       player = new api.Player(playerFrame, {
         events: {
           onReady: (event: { target: YouTubePlayerInstance }) => {
-            if (disposed) return
+            if (disposed || failed) return
             window.clearTimeout(timeout)
-            playerReady = true
+            if (!playbackHasStarted) timeout = window.setTimeout(fail, 10000)
             setReady(true)
             postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer youtube ready id=${videoId}` })
             playerRef.current = event.target
@@ -922,19 +936,20 @@ function YouTubeTrailer(props: {
           },
           onError: (event: { data: number }) => {
             postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer youtube error id=${videoId} code=${event.data}` })
-            if (!disposed) latestPropsRef.current.onError()
+            fail()
           },
           onStateChange: (event: { data: number }) => {
-            if (disposed || event.data !== 1 || playbackHasStarted) return
+            if (disposed || failed || event.data !== 1 || playbackHasStarted) return
+            window.clearTimeout(timeout)
             playbackHasStarted = true
             postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer youtube playing id=${videoId}` })
             setPlaybackStarted(true)
             latestPropsRef.current.onPlaybackStarted()
           },
           onAutoplayBlocked: () => {
-            if (disposed) return
-            window.clearTimeout(timeout)
-            playerReady = true
+            if (disposed || failed || playbackHasStarted) return
+            if (retriedMuted) return fail()
+            retriedMuted = true
             setReady(true)
             postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer youtube autoplay blocked id=${videoId}` })
             player?.mute()
@@ -949,7 +964,7 @@ function YouTubeTrailer(props: {
         command: 'debugLog',
         message: `trailer youtube api failed id=${videoId} error=${error instanceof Error ? error.message : String(error)}`
       })
-      if (!disposed) latestPropsRef.current.onError()
+      fail()
     })
     return () => {
       disposed = true
@@ -974,7 +989,7 @@ function YouTubeTrailer(props: {
       <div className={`library-detail-trailer-host ${ready ? 'is-ready' : ''}`}>
         <div ref={playerHostRef} />
       </div>
-      {!ready ? <div className="library-detail-trailer-loading"><span /></div> : null}
+      {!playbackStarted ? <div className="library-detail-trailer-loading"><span /></div> : null}
     </div>
   )
 }
@@ -1051,31 +1066,30 @@ function DetailPanelContent(props: {
     }
   }, [detailMenu])
 
-  const [trailerPlaying, setTrailerPlaying] = useState(false)
+  // The panel key owns this playback session. Metadata writes (including
+  // our own search result) must not tear down the active player.
+  const isPresent = useIsPresent()
+  const cachedTrailerUrls = useMemo(() => {
+    const urls = [props.item.trailerUrl, ...(props.item.trailerUrls ?? [])]
+    return [...new Set(urls.filter((url): url is string =>
+      typeof url === 'string' && trailerUrlMatchesSource(url, props.trailerSource) && Boolean(embeddedTrailerUrl(url))
+    ))]
+  }, [props.item.trailerUrl, props.item.trailerUrls, props.trailerSource])
+  const [activeTrailerUrls, setActiveTrailerUrls] = useState<string[]>([])
+  const trailerPlaying = activeTrailerUrls.length > 0
   const [trailerPlaybackStarted, setTrailerPlaybackStarted] = useState(false)
-  const initialTrailerUrls = useCallback((): string[] => [...new Set([
-    props.item.trailerUrl,
-    ...(props.item.trailerUrls ?? [])
-  ].filter((url): url is string => typeof url === 'string' && trailerUrlMatchesSource(url, props.trailerSource)))], [
-    props.item.trailerUrl,
-    props.item.trailerUrls,
-    props.trailerSource
-  ])
-  const [resolvedTrailerUrls, setResolvedTrailerUrls] = useState<string[]>(initialTrailerUrls)
-  const [trailerUrlIndex, setTrailerUrlIndex] = useState(0)
   const [isResolvingTrailer, setIsResolvingTrailer] = useState(false)
   const [trailerPlaybackFailed, setTrailerPlaybackFailed] = useState(false)
-  const [trailerMuted, setTrailerMuted] = useState(
-    !props.trailerSoundEnabled
-  )
-  const autoPlayedTrailerRef = useRef('')
+  const [trailerMuted, setTrailerMuted] = useState(!props.trailerSoundEnabled)
+  const trailerIntentRef = useRef<'pending' | 'awaitingLinks' | 'handled'>('pending')
+  const usedSingleCachedLinkRef = useRef(false)
   const trailerAbortControllerRef = useRef<AbortController>()
-  const toggleTrailerRef = useRef<() => Promise<void>>()
+  const startTrailerRef = useRef<() => Promise<void>>()
   const [overviewExpanded, setOverviewExpanded] = useState(false)
   const [overviewOverflowing, setOverviewOverflowing] = useState(false)
   const [overviewExpandedHeight, setOverviewExpandedHeight] = useState(0)
   const overviewRef = useRef<HTMLParagraphElement>(null)
-  const resolvedTrailerUrl = resolvedTrailerUrls[trailerUrlIndex]
+  const resolvedTrailerUrl = activeTrailerUrls[0] ?? cachedTrailerUrls[0]
   const trailerEmbedUrl = useMemo(() => embeddedTrailerUrl(resolvedTrailerUrl), [resolvedTrailerUrl])
   const trailerYouTubeId = useMemo(() => youtubeVideoId(resolvedTrailerUrl), [resolvedTrailerUrl])
   const resumeEpisodeId = props.resumeEpisode?.id
@@ -1142,97 +1156,86 @@ function DetailPanelContent(props: {
   }
 
   useEffect(() => {
-    trailerAbortControllerRef.current?.abort()
-    setSelectedVersionId(props.item.id)
-    setTrailerPlaying(false)
-    setTrailerPlaybackStarted(false)
-    setResolvedTrailerUrls(initialTrailerUrls())
-    setTrailerUrlIndex(0)
-    setIsResolvingTrailer(false)
-    setTrailerPlaybackFailed(false)
-    const defaultMuted = !props.trailerSoundEnabled
-    setTrailerMuted(defaultMuted)
-    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: defaultMuted })
-    setOverviewExpanded(false)
-    setOverviewOverflowing(false)
-    setOverviewExpandedHeight(0)
-  }, [initialTrailerUrls, props.item.id, props.trailerSoundEnabled, props.trailerSource])
-
-  useEffect(() => {
-    const defaultMuted = !props.trailerSoundEnabled
-    setTrailerMuted(defaultMuted)
-    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: defaultMuted })
+    const muted = !props.trailerSoundEnabled
+    setTrailerMuted(muted)
+    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted })
   }, [props.trailerSoundEnabled])
 
-  useEffect(() => {
-    const urls = initialTrailerUrls()
-    if (urls.length) setResolvedTrailerUrls(urls)
-  }, [initialTrailerUrls])
-
-  async function toggleTrailer(): Promise<void> {
-    setTrailerPlaybackFailed(false)
-    if (trailerPlaying) {
-      setTrailerPlaying(false)
-      setTrailerPlaybackStarted(false)
-      setTrailerMuted(false)
-      postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: false })
-      return
-    }
+  function stopTrailer(): void {
+    trailerIntentRef.current = 'handled'
+    trailerAbortControllerRef.current?.abort()
+    trailerAbortControllerRef.current = undefined
+    setIsResolvingTrailer(false)
+    setActiveTrailerUrls([])
     setTrailerPlaybackStarted(false)
-    if (trailerEmbedUrl && resolvedTrailerUrls.length > 1) {
-      const defaultMuted = !props.trailerSoundEnabled
-      setTrailerMuted(defaultMuted)
-      postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: defaultMuted })
-      setTrailerPlaying((playing) => !playing)
+    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: false })
+  }
+
+  async function startTrailer(failedVideoId?: string): Promise<void> {
+    if (!isPresent || (trailerPlaying && !failedVideoId) || trailerAbortControllerRef.current) return
+    const retryLookup = trailerPlaybackFailed && trailerIntentRef.current !== 'awaitingLinks'
+    trailerIntentRef.current = 'handled'
+    setTrailerPlaybackFailed(false)
+    setTrailerPlaybackStarted(false)
+    let urls = failedVideoId ? [] : cachedTrailerUrls
+    usedSingleCachedLinkRef.current = !retryLookup && urls.length === 1
+    if (!urls.length || retryLookup) {
+      setActiveTrailerUrls([])
+      const request = new AbortController()
+      trailerAbortControllerRef.current = request
+      setIsResolvingTrailer(true)
+      try {
+        const found = await props.onTrailerIntent(props.item, request.signal)
+        if (request.signal.aborted) return
+        const playable = [...new Set(found.filter((url) =>
+          embeddedTrailerUrl(url) && (!failedVideoId || youtubeVideoId(url) !== failedVideoId)
+        ))]
+        if (playable.length) urls = playable
+      } catch {
+        if (request.signal.aborted) return
+      } finally {
+        if (trailerAbortControllerRef.current === request) {
+          trailerAbortControllerRef.current = undefined
+          setIsResolvingTrailer(false)
+        }
+      }
+    }
+    if (!urls.length) {
+      if (!props.trailerAutoPlayReady && !failedVideoId) trailerIntentRef.current = 'awaitingLinks'
+      setTrailerPlaybackFailed(true)
       return
     }
-    setIsResolvingTrailer(true)
-    trailerAbortControllerRef.current?.abort()
-    const abortController = new AbortController()
-    trailerAbortControllerRef.current = abortController
-    try {
-      const urls = await props.onTrailerIntent(props.item, abortController.signal)
-      if (urls.length) {
-        setResolvedTrailerUrls(urls)
-        setTrailerUrlIndex(0)
-        const defaultMuted = !props.trailerSoundEnabled
-        setTrailerMuted(defaultMuted)
-        postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: defaultMuted })
-        setTrailerPlaying(true)
-      } else if (trailerEmbedUrl) {
-        const defaultMuted = !props.trailerSoundEnabled
-        setTrailerMuted(defaultMuted)
-        postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: defaultMuted })
-        setTrailerPlaying(true)
-      }
-    } catch (error) {
-      if (!(error instanceof DOMException && error.name === 'AbortError')) throw error
-    } finally {
-      if (trailerAbortControllerRef.current === abortController) {
-        trailerAbortControllerRef.current = undefined
-        setIsResolvingTrailer(false)
-      }
-    }
+    const muted = !props.trailerSoundEnabled
+    setTrailerMuted(muted)
+    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted })
+    setActiveTrailerUrls(urls)
   }
-  toggleTrailerRef.current = toggleTrailer
-
-  useEffect(() => () => {
-    trailerAbortControllerRef.current?.abort()
-    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: false })
-  }, [])
+  startTrailerRef.current = startTrailer
 
   useEffect(() => {
-    if (!props.trailerAutoPlay) {
-      autoPlayedTrailerRef.current = ''
-      return
+    if (!isPresent) {
+      stopTrailer()
+      trailerIntentRef.current = 'pending'
     }
-    if (!props.trailerAutoPlayReady) return
-    const autoPlayKey = `${props.item.id}:${props.trailerSource}`
-    if (autoPlayedTrailerRef.current === autoPlayKey) return
-    autoPlayedTrailerRef.current = autoPlayKey
-    postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer auto start item=${props.item.id} source=${props.trailerSource}` })
-    void toggleTrailerRef.current?.()
-  }, [props.item.id, props.trailerSource, props.trailerAutoPlay, props.trailerAutoPlayReady])
+    return () => {
+      trailerAbortControllerRef.current?.abort()
+      postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: false })
+    }
+  }, [isPresent])
+
+  const hasCachedTrailer = cachedTrailerUrls.length > 0
+  useEffect(() => {
+    if (!props.trailerAutoPlay || !isPresent || trailerIntentRef.current === 'handled') return
+    if (trailerIntentRef.current === 'awaitingLinks' && !hasCachedTrailer) return
+    // Prefer the Emby item's own links, but don't wait forever if detail
+    // loading fails. Manual playback or starting the feature wins this race.
+    const timer = window.setTimeout(() => {
+      if (trailerIntentRef.current === 'handled') return
+      postNativeCommand({ type: 'command', command: 'debugLog', message: `trailer auto start item=${props.item.id} source=${props.trailerSource}` })
+      void startTrailerRef.current?.()
+    }, props.trailerAutoPlayReady || hasCachedTrailer ? 0 : 2500)
+    return () => window.clearTimeout(timer)
+  }, [isPresent, props.item.id, props.trailerSource, props.trailerAutoPlay, props.trailerAutoPlayReady, hasCachedTrailer, trailerPlaybackFailed])
 
   useEffect(() => {
     const nextAudioStreams = selectedPlaybackVersion.streamSpecs?.filter((stream) => stream.type === 'audio') ?? []
@@ -1268,10 +1271,7 @@ function DetailPanelContent(props: {
     subtitleTrackIndex: number,
     startPositionRatio = item.progress
   ): void {
-    setTrailerPlaying(false)
-    setTrailerPlaybackStarted(false)
-    setTrailerMuted(false)
-    postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: false })
+    stopTrailer()
     const isResumeEpisode = (item.providerItemId ?? item.id) === resumeEpisodeId
     props.onPlayIntent(item, audioTrackIndex, subtitleTrackIndex, isResumeEpisode ? playbackProgress : startPositionRatio)
   }
@@ -1282,6 +1282,7 @@ function DetailPanelContent(props: {
         {hasArtwork && <LibraryMediaArtwork background={backdrop} className="library-detail-backdrop-image" />}
         {trailerPlaying && trailerYouTubeId ? (
           <YouTubeTrailer
+            key={trailerYouTubeId}
             videoId={trailerYouTubeId}
             muted={trailerMuted}
             onPlaybackStarted={() => setTrailerPlaybackStarted(true)}
@@ -1290,13 +1291,17 @@ function DetailPanelContent(props: {
               postNativeCommand({ type: 'command', command: 'setLibraryWebViewMuted', muted: true })
             }}
             onError={() => {
-              if (trailerUrlIndex + 1 < resolvedTrailerUrls.length) {
-                setTrailerUrlIndex((index) => index + 1)
+              setTrailerPlaybackStarted(false)
+              if (activeTrailerUrls.length > 1) {
+                setActiveTrailerUrls(activeTrailerUrls.slice(1))
+                return
+              }
+              if (usedSingleCachedLinkRef.current) {
+                void startTrailer(trailerYouTubeId)
                 return
               }
               setTrailerPlaybackFailed(true)
-              setTrailerPlaying(false)
-              setTrailerPlaybackStarted(false)
+              stopTrailer()
             }}
           />
         ) : trailerPlaying && trailerEmbedUrl ? (
@@ -1384,7 +1389,10 @@ function DetailPanelContent(props: {
                   ? (props.language === 'zh' ? '从 B 站搜索预告片' : 'Find trailer on Bilibili')
                   : (props.language === 'zh' ? '从 TMDB 查找预告片' : 'Find trailer on TMDB')
                 : undefined}
-            onClick={() => { void toggleTrailer() }}
+            onClick={() => {
+              if (trailerPlaying) stopTrailer()
+              else void startTrailer()
+            }}
           >
             <Film size={16} />
             <span>{isResolvingTrailer ? (props.language === 'zh' ? '查找中…' : 'Finding…') : trailerPlaying ? (zh ? '关闭预告' : 'Close trailer') : (zh ? '预告片' : 'Trailer')}</span>
@@ -4449,17 +4457,32 @@ export default function LibraryApp(): JSX.Element {
       const urls = trailerSettings.source === 'bilibili'
         ? await searchBilibiliTrailerUrls(item, trailerSettings, signal)
         : await fetchTmdbTrailerUrls(item, tmdbSettings, signal)
+      signal.throwIfAborted()
       debugLibraryPlayback(`trailer lookup result item=${item.id} source=${trailerSettings.source} count=${urls.length}`)
       if (!urls.length) {
         const provider = trailerSettings.source === 'bilibili' ? (language === 'zh' ? 'B 站' : 'Bilibili') : 'TMDB'
         setPlayIntent(language === 'zh' ? `${provider}没有找到可信的预告片` : `${provider} did not return a reliable trailer`)
         return []
       }
-      const updatedItem = { ...item, trailerUrl: urls[0], trailerUrls: urls }
-      if (sourceFor(item.sourceId).kind === 'Emby') {
-        setDetailItemsById((current) => new Map(current).set(item.id, updatedItem))
-      } else {
-        await applyUpdatedMediaItem(updatedItem)
+      // A trailer result is a cache update, not a metadata edit. Rebuilding
+      // the source here also selected the old item after a fast navigation.
+      const patch = (current: MediaItem): MediaItem =>
+        current.id === item.id && current.sourceId === item.sourceId
+          ? { ...current, trailerUrl: urls[0], trailerUrls: urls }
+          : current
+      setDetailItemsById((current) => {
+        const detail = current.get(item.id)
+        return new Map(current).set(item.id, patch(detail?.sourceId === item.sourceId ? detail : item))
+      })
+      if (sourceFor(item.sourceId).kind !== 'Emby') {
+        const existing = allItemsRef.current.find((row) => row.id === item.id && row.sourceId === item.sourceId)
+        if (existing) {
+          allItemsRef.current = mapChanged(allItemsRef.current, patch)
+          setAllItems(allItemsRef.current)
+          setVisibleItems((current) => mapChanged(current, patch))
+          setContinueItems((current) => mapChanged(current, patch))
+          void client.updateItem(patch(existing)).catch(() => debugLibraryPlayback('trailer cache write failed'))
+        }
       }
       return urls
     } catch (error) {
@@ -6439,7 +6462,7 @@ export default function LibraryApp(): JSX.Element {
       <AnimatePresence mode="wait">
       {showDetailPanel && selectedDetailItem ? (
         <DetailPanelContent
-          key={`${selectedDetailItem.id}:${resumeEpisode?.id ?? ''}:${trailerSettings.source}`}
+          key={`${selectedDetailItem.sourceId}:${selectedDetailItem.id}:${resumeEpisode?.id ?? ''}:${trailerSettings.source}`}
           item={selectedDetailItem}
           resumeEpisode={resumeEpisode}
           source={sourceFor(selectedDetailItem.sourceId)}
