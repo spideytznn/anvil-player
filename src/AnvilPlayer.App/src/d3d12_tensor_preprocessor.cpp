@@ -354,27 +354,7 @@ bool D3D12TensorPreprocessor::CreatePipeline() {
     // Vision preprocessors. Each endpoint is evaluated independently, but
     // both are mapped to the same output mode and physical target peak before
     // RIFE sees either image.
-    const std::string displayMappingHlsl = R"(
-float display_hdr10plus_curve(uint endpoint, float t) {
-    float position=saturate(t)*15.0;
-    int lower=clamp((int)floor(position),0,14),upper=lower+1;
-    float a=displayHdr10PlusCurve[endpoint][lower/4][lower%4];
-    float b=displayHdr10PlusCurve[endpoint][upper/4][upper%4];
-    return lerp(a,b,position-lower);
-}
-float3 display_apply_hdr10plus(uint endpoint,float3 sourceNits) {
-    float4 a=displayHdr10PlusA[endpoint],b=displayHdr10PlusB[endpoint];
-    if(a.x<0.5) return max(sourceNits,0.0);
-    float3 nits=max(sourceNits,0.0);
-    float maxRgb=max(nits.r,max(nits.g,nits.b));
-    if(maxRgb<=0.0001) return nits;
-    float x=saturate(maxRgb/max(a.z,1.0)),kx=a.w,ky=b.x;
-    float y=x<=kx?x*ky/max(kx,0.0001):
-        ky+(1.0-ky)*display_hdr10plus_curve(endpoint,(x-kx)/max(1.0-kx,0.0001));
-    float3 mapped=nits*(y*max(a.y,1.0)/maxRgb);
-    float luma=max(dot(mapped,float3(0.2627,0.6780,0.0593)),0.0);
-    return max(luma.xxx+(mapped-luma.xxx)*max(b.z,0.0),0.0);
-}
+    const std::string displayMappingHlsl = std::string(kHdr10PlusHlsl) + R"(
 float2 display_hdr_curve_point(uint endpoint,int index) {
     float4 pairs=displayHdrToneCurve[endpoint][index/2];
     return (index&1)==0?pairs.xy:pairs.zw;
@@ -433,13 +413,14 @@ float3 display_sdr_tone_map(uint endpoint,float3 sourceNits) {
 float3 display_finish_mapping(uint endpoint,float3 nits) {
     nits=display_apply_hdr_curve(endpoint,nits);
     nits=display_apply_peak_mapping(endpoint,nits);
-    if(displayTone[endpoint].x<0.5) nits=display_sdr_tone_map(endpoint,nits);
+    if(displayTone[endpoint].x<0.5 && displayHdr10PlusA[endpoint].x<0.5) nits=display_sdr_tone_map(endpoint,nits);
     return nits_to_pq(max(nits,0.0));
 }
-float3 display_map_encoded(uint endpoint,float3 encoded) {
+float3 display_map_encoded(uint endpoint,float2 uv,float3 encoded) {
     if(displayOptions[endpoint].x<0.5) return encoded;
-    return display_finish_mapping(endpoint,
-        display_apply_hdr10plus(endpoint,pq_to_nits(encoded)));
+    float3 nits=pq_to_nits(encoded);
+    if(displayHdr10PlusA[endpoint].x>0.5) nits=dynamic_map(endpoint,uv,nits);
+    return display_finish_mapping(endpoint,nits);
 }
 )";
 
@@ -471,8 +452,7 @@ cbuffer DisplayMappingConstants : register(b2) {
     float4 displayTone[2];
     float4 displayOptions[2];
     float4 displayHdr10PlusA[2];
-    float4 displayHdr10PlusB[2];
-    float4 displayHdr10PlusCurve[2][4];
+    float4 dynamicHdr[2][3][20];
     float4 displayHdrToneCurve[2][5];
 };
 )") + std::string(D3D12DolbyVisionHlsl()) + R"(
@@ -563,7 +543,7 @@ float3 load_first(float2 uv,float2 displayUv) {
             float3(sample_el_y(firstElY,elUv,doviComposerScale[0].w>0.5),sample_el_uv(firstElUv,elUv,doviComposerScale[0].w>0.5)));
         float3 encoded=dovi_decode_reshaped(0,composed);
         if(displayOptions[0].x<0.5) return encoded;
-        float3 nits=display_apply_hdr10plus(0,pq_to_nits(encoded));
+        float3 nits=pq_to_nits(encoded);
         if(displayOptions[0].z>0.5)
             nits=dovi_apply_display_trim(0,nits,displayTone[0].z);
         return display_finish_mapping(0,nits);
@@ -571,12 +551,12 @@ float3 load_first(float2 uv,float2 displayUv) {
     if(doviSignalMeta[0].x>0.5) {
         float3 encoded=dovi_decode_single_layer(0,saturate(float3(y,chroma)*doviSignalMeta[0].w));
         if(displayOptions[0].x<0.5) return encoded;
-        float3 nits=display_apply_hdr10plus(0,pq_to_nits(encoded));
+        float3 nits=pq_to_nits(encoded);
         if(displayOptions[0].z>0.5)
             nits=dovi_apply_display_trim(0,nits,displayTone[0].z);
         return display_finish_mapping(0,nits);
     }
-    return display_map_encoded(0,
+    return display_map_encoded(0,displayUv,
         canonical(yuv_to_rgb(y,chroma,firstModes),firstModes,hlgPeakNits.x));
 }
 float3 load_second(float2 uv,float2 displayUv) {
@@ -590,7 +570,7 @@ float3 load_second(float2 uv,float2 displayUv) {
             float3(sample_el_y(secondElY,elUv,doviComposerScale[1].w>0.5),sample_el_uv(secondElUv,elUv,doviComposerScale[1].w>0.5)));
         float3 encoded=dovi_decode_reshaped(1,composed);
         if(displayOptions[1].x<0.5) return encoded;
-        float3 nits=display_apply_hdr10plus(1,pq_to_nits(encoded));
+        float3 nits=pq_to_nits(encoded);
         if(displayOptions[1].z>0.5)
             nits=dovi_apply_display_trim(1,nits,displayTone[1].z);
         return display_finish_mapping(1,nits);
@@ -598,12 +578,12 @@ float3 load_second(float2 uv,float2 displayUv) {
     if(doviSignalMeta[1].x>0.5) {
         float3 encoded=dovi_decode_single_layer(1,saturate(float3(y,chroma)*doviSignalMeta[1].w));
         if(displayOptions[1].x<0.5) return encoded;
-        float3 nits=display_apply_hdr10plus(1,pq_to_nits(encoded));
+        float3 nits=pq_to_nits(encoded);
         if(displayOptions[1].z>0.5)
             nits=dovi_apply_display_trim(1,nits,displayTone[1].z);
         return display_finish_mapping(1,nits);
     }
-    return display_map_encoded(1,
+    return display_map_encoded(1,displayUv,
         canonical(yuv_to_rgb(y,chroma,secondModes),secondModes,hlgPeakNits.y));
 }
 uint pack_half2(float first, float second) {
@@ -671,8 +651,7 @@ cbuffer DisplayMappingConstants : register(b2) {
     float4 displayTone[2];
     float4 displayOptions[2];
     float4 displayHdr10PlusA[2];
-    float4 displayHdr10PlusB[2];
-    float4 displayHdr10PlusCurve[2][4];
+    float4 dynamicHdr[2][3][20];
     float4 displayHdrToneCurve[2][5];
 };
 float3 pq_to_nits(float3 v) {
@@ -745,16 +724,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 secondUv1 = lerp(secondSourceRect.xy, secondSourceRect.zw, p1);
     float2 stepA = (firstSourceRect.zw - firstSourceRect.xy) / float2(outputSize);
     float2 stepB = (secondSourceRect.zw - secondSourceRect.xy) / float2(outputSize);
-    float3 a0 = display_map_encoded(0,canonical(sample_yuv420(
+    float3 a0 = display_map_encoded(0,p0,canonical(sample_yuv420(
         firstY, firstUv, linearClamp, firstUv0, firstSourceRect, firstEnhancementRect,
         stepA, firstModes), firstModes, hlgPeakNits.x));
-    float3 a1 = display_map_encoded(0,canonical(sample_yuv420(
+    float3 a1 = display_map_encoded(0,p1,canonical(sample_yuv420(
         firstY, firstUv, linearClamp, firstUv1, firstSourceRect, firstEnhancementRect,
         stepA, firstModes), firstModes, hlgPeakNits.x));
-    float3 b0 = display_map_encoded(1,canonical(sample_yuv420(
+    float3 b0 = display_map_encoded(1,p0,canonical(sample_yuv420(
         secondY, secondUv, linearClamp, secondUv0, secondSourceRect, secondEnhancementRect,
         stepB, secondModes), secondModes, hlgPeakNits.y));
-    float3 b1 = display_map_encoded(1,canonical(sample_yuv420(
+    float3 b1 = display_map_encoded(1,p1,canonical(sample_yuv420(
         secondY, secondUv, linearClamp, secondUv1, secondSourceRect, secondEnhancementRect,
         stepB, secondModes), secondModes, hlgPeakNits.y));
     accumulate_scene_metrics(x, id.y, a0, b0);
@@ -801,8 +780,7 @@ cbuffer DisplayMappingConstants : register(b2) {
     float4 displayTone[2];
     float4 displayOptions[2];
     float4 displayHdr10PlusA[2];
-    float4 displayHdr10PlusB[2];
-    float4 displayHdr10PlusCurve[2][4];
+    float4 dynamicHdr[2][3][20];
     float4 displayHdrToneCurve[2][5];
 };
 float3 rec709_to_rec2020(float3 value) {
@@ -853,13 +831,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint x1=min(x+1,outputSize.x-1);
     float2 p0=(float2(x,id.y)+0.5)/float2(outputSize);
     float2 p1=(float2(x1,id.y)+0.5)/float2(outputSize);
-    float3 a0=display_map_encoded(0,
+    float3 a0 = display_map_encoded(0,p0,
         canonical(firstRgb.SampleLevel(linearClamp,p0,0).rgb,firstModes.z));
-    float3 a1=display_map_encoded(0,
+    float3 a1 = display_map_encoded(0,p1,
         canonical(firstRgb.SampleLevel(linearClamp,p1,0).rgb,firstModes.z));
-    float3 b0=display_map_encoded(1,
+    float3 b0 = display_map_encoded(1,p0,
         canonical(secondRgb.SampleLevel(linearClamp,p0,0).rgb,secondModes.z));
-    float3 b1=display_map_encoded(1,
+    float3 b1 = display_map_encoded(1,p1,
         canonical(secondRgb.SampleLevel(linearClamp,p1,0).rgb,secondModes.z));
     accumulate_scene_metrics(x,id.y,a0,b0);
     [unroll] for(uint channel=0;channel<3;++channel) {

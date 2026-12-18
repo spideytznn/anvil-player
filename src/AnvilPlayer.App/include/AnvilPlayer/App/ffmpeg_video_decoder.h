@@ -169,7 +169,9 @@ struct NativeVideoFrame {
         return HasEnhancementD3D12Texture() || HasEnhancementYuv();
     }
 
+    bool hybridHdr = false;
     bool enhancementMatched = false;
+    bool enhancementHardware = false;
     bool interleavedDolbyVision = false;
     int64_t pairPtsUs = AV_NOPTS_VALUE;
     int64_t layerDeltaUs = 0;

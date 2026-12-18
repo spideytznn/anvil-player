@@ -39,6 +39,13 @@ extern "C" {
 namespace anvil::app {
 
 struct DoviLibplaceboFilterState {
+    struct Pending {
+        std::chrono::milliseconds pts;
+        uint64_t timeline;
+        std::shared_ptr<const anvil::playback::DolbyVisionFrameMetadata> metadata;
+        bool hybrid;
+    };
+    std::deque<Pending> pending;
     AVFilterGraph* graph = nullptr;
     AVFilterContext* source = nullptr;
     AVFilterContext* sink = nullptr;
@@ -2696,6 +2703,9 @@ void FfmpegVideoDecoder::DecodeLoop() {
                 avcodec_send_packet(codecCtx, nullptr);
                 DrainDecoder(codecCtx, swsCtx, frame, softwareFrame, streamTimeBase, serial);
                 TryPublishPendingDolbyVisionBaseFrame(true);
+                if (doviLibplaceboFilter_ && !dolbyVisionLibplaceboFailed_) {
+                    TryPublishDoviLibplaceboFrame(nullptr, streamTimeBase, {}, serial);
+                }
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
@@ -3730,6 +3740,8 @@ bool FfmpegVideoDecoder::EnsureDoviLibplaceboFilter(AVFrame* frame, const AVRati
     params->sample_aspect_ratio = sampleAspect;
     params->color_space = frame->colorspace;
     params->color_range = frame->color_range;
+    params->chroma_location = frame->chroma_location;
+    params->alpha_mode = frame->alpha_mode;
     error = av_buffersrc_parameters_set(state->source, params);
     av_free(params);
     if (error < 0) {
@@ -3816,15 +3828,13 @@ bool FfmpegVideoDecoder::TryPublishDoviLibplaceboFrame(AVFrame* frame,
                                                        const AVRational timeBase,
                                                        const std::chrono::milliseconds pts,
                                                        uint64_t& serial) {
-    if (!frame || dolbyVisionLibplaceboFailed_) {
-        return false;
-    }
-    if (!EnsureDoviLibplaceboFilter(frame, timeBase)) {
+    if (dolbyVisionLibplaceboFailed_ || (!frame && !doviLibplaceboFilter_)) return false;
+    if (frame && !EnsureDoviLibplaceboFilter(frame, timeBase)) {
         dolbyVisionLibplaceboFailed_ = true;
         return false;
     }
 
-    const auto inputDovi = ExtractFrameDolbyVisionMetadata(frame);
+    const auto inputDovi = frame ? ExtractFrameDolbyVisionMetadata(frame) : nullptr;
     if (inputDovi && inputDovi->valid) {
         const bool metadataChanged =
             !dolbyVisionDynamicMetadataLogged_ ||
@@ -3837,14 +3847,29 @@ bool FfmpegVideoDecoder::TryPublishDoviLibplaceboFrame(AVFrame* frame,
             dolbyVisionDynamicMetadataLogged_ = true;
             dolbyVisionLastDynamicMetadataFingerprint_ = inputDovi->dynamicMetadataFingerprint;
         }
-    } else if (!dolbyVisionDynamicMetadataLogged_) {
+    } else if (frame && !dolbyVisionDynamicMetadataLogged_) {
         LogThread(LogLevel::Warning,
                   L"decoder",
                   L"dolby_vision_dynamic_metadata path=libplacebo frame_side_data=missing");
         dolbyVisionDynamicMetadataLogged_ = true;
     }
 
-    int error = av_buffersrc_add_frame_flags(doviLibplaceboFilter_->source, frame, AV_BUFFERSRC_FLAG_KEEP_REF);
+    // libplacebo may retain an input for look-ahead. Pair output with the
+    // original PTS/RPU instead of borrowing the next frame's trim metadata.
+    auto& pending = doviLibplaceboFilter_->pending;
+    if (frame && pending.size() >= 16) {
+        dolbyVisionLibplaceboFailed_ = true;
+        return false;
+    }
+    const bool hybrid = inputDovi && inputDovi->valid &&
+        av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    AVFrame* copy = hybrid ? av_frame_clone(frame) : nullptr;
+    if (hybrid && !copy) return false;
+    if (copy) av_frame_remove_side_data(copy, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+    int error = av_buffersrc_add_frame_flags(doviLibplaceboFilter_->source, copy ? copy : frame,
+                                             AV_BUFFERSRC_FLAG_KEEP_REF);
+    av_frame_free(&copy);
+    if (error >= 0 && frame) pending.push_back({pts, CurrentTimelineSerial(), inputDovi, hybrid});
     if (error < 0) {
         LogThread(LogLevel::Warning,
                   L"decoder",
@@ -3876,6 +3901,12 @@ bool FfmpegVideoDecoder::TryPublishDoviLibplaceboFrame(AVFrame* frame,
             return false;
         }
 
+        if (pending.empty()) {
+            av_frame_free(&filtered);
+            continue;
+        }
+        auto input = std::move(pending.front());
+        pending.pop_front();
         produced = true;
         const int outW = filtered->width;
         const int outH = filtered->height;
@@ -3923,15 +3954,16 @@ bool FfmpegVideoDecoder::TryPublishDoviLibplaceboFrame(AVFrame* frame,
         queued.bgra = std::move(pixels);
         queued.softwareFormat = outputFormat;
         queued.color = hdrOutput ? HdrBt2020PqColorMetadata() : SdrBt709ColorMetadata();
-        queued.dovi = inputDovi;
+        queued.dovi = input.metadata;
+        queued.hybridHdr = input.hybrid;
         queued.dynamicMetadataPath =
-            inputDovi && inputDovi->valid && (inputDovi->dmLevel2Present || inputDovi->dmLevel3Present || inputDovi->dmLevel8Present)
+            queued.dovi && queued.dovi->valid && (queued.dovi->dmLevel2Present || queued.dovi->dmLevel3Present || queued.dovi->dmLevel8Present)
                 ? L"dolby_vision_libplacebo+trim"
                 : L"dolby_vision_libplacebo";
-        queued.dynamicMetadataDetails = DoviFrameSummary(inputDovi.get());
-        queued.pts = pts;
+        queued.dynamicMetadataDetails = DoviFrameSummary(queued.dovi.get());
+        queued.pts = input.pts;
         queued.serial = ++serial;
-        queued.timelineSerial = CurrentTimelineSerial();
+        queued.timelineSerial = input.timeline;
         RefreshFrameSubtitles(queued);
 
         if (!dolbyVisionLibplaceboFrameLogged_) {
@@ -4008,6 +4040,7 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
     dolbyVisionEnhancementFrames_.pop_front();
 
     frame.enhancementMatched = true;
+    frame.enhancementHardware = matched.gpuFrame.HasD3D12Texture();
     frame.layerDeltaUs = matched.pairPtsUs - frame.pairPtsUs;
     frame.enhancementYuv = std::move(matched.yuv);
     if (matched.gpuFrame.HasD3D12Texture()) {
@@ -4534,6 +4567,11 @@ bool FfmpegVideoDecoder::TryBuildD3D12TextureFrame(AVFrame* frame,
     out.chromaLocation = frame->chroma_location != AVCHROMA_LOC_UNSPECIFIED
         ? frame->chroma_location : streamChromaLocation_;
     out.hdr10Plus = ExtractHdr10PlusMetadata(frame);
+    if (out.hdr10Plus && out.hdr10Plus->valid) {
+        hdr10PlusDetected_.store(true);
+        out.dynamicMetadataPath = L"hdr10plus_st2094_40";
+        out.dynamicMetadataDetails = Hdr10PlusFrameSummary(out.hdr10Plus.get());
+    }
     out.dolbyVisionRpu = ExtractDolbyVisionRpu(frame);
     out.pts = pts;
     out.serial = ++serial;

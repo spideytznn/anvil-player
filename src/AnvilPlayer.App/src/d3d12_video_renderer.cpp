@@ -99,8 +99,6 @@ struct CompositionConstants {
     float targetPeakNits = 100.0f;
     float padding = 0.0f;
     float hdr10PlusA[4]{};
-    float hdr10PlusB[4]{};
-    float hdr10PlusCurve[16]{};
     // Packed as five float4 values: (input, output) pairs 0..8. The final
     // float2 is unused so the layout matches HLSL constant-buffer packing.
     float hdrToneCurve[20]{};
@@ -116,7 +114,7 @@ struct TensorCompositionConstants {
 
 static_assert(sizeof(TensorCompositionConstants) == 8 * sizeof(UINT));
 
-static_assert(sizeof(CompositionConstants) == 60 * sizeof(UINT));
+static_assert(sizeof(CompositionConstants) == 40 * sizeof(UINT));
 
 UINT MatrixMode(const VideoMatrixCoefficients matrix) {
     switch (matrix) {
@@ -246,41 +244,16 @@ const wchar_t* DoviTrimSourceName(const DoviDisplayTrimSource source) noexcept {
     }
 }
 
-float SampleHdr10PlusBezier(const Hdr10PlusFrameMetadata& metadata,
-                            const float position) noexcept {
-    const int anchorCount = std::min<int>(metadata.anchorCount, 15);
-    const int degree = anchorCount + 1;
-    std::array<double, 17> points{};
-    for (int index = 0; index < anchorCount; ++index) {
-        points[index + 1] = std::clamp(
-            static_cast<double>(metadata.bezierAnchors[index]), 0.0, 1.0);
-    }
-    points[degree] = 1.0;
-    const double t = std::clamp(static_cast<double>(position), 0.0, 1.0);
-    for (int level = degree; level > 0; --level) {
-        for (int index = 0; index < level; ++index) {
-            points[index] += (points[index + 1] - points[index]) * t;
-        }
-    }
-    return static_cast<float>(std::clamp(points[0], 0.0, 1.0));
-}
+constexpr UINT64 kDynamicOffset = (sizeof(DoviShaderConstantsPair) + 255ull) & ~255ull;
 
-void FillHdr10PlusConstants(CompositionConstants& constants,
-                            const NativeVideoFrame& frame) noexcept {
-    const Hdr10PlusFrameMetadata* metadata = frame.hdr10Plus.get();
-    if (!UseHdr10PlusMapping(metadata, FrameDolbyVisionMetadata(frame) != nullptr)) return;
+void FillHdr10PlusConstants(CompositionConstants& constants, const NativeVideoFrame& frame,
+                            void* destination) noexcept {
+    if (!UseHdr10PlusMapping(frame.hdr10Plus.get(), FrameDolbyVisionMetadata(frame) != nullptr)) return;
+    const float peak = constants.hdrOutput > 0.5f ? constants.targetPeakNits : 100.0f;
+    const auto map = BuildHdr10PlusMap(*frame.hdr10Plus, peak, frame.width, frame.height);
+    std::memcpy(destination, &map, sizeof(map));
     constants.hdr10PlusA[0] = 1.0f;
-    constants.hdr10PlusA[1] = std::max(metadata->targetedPeakNits, 1.0f);
-    constants.hdr10PlusA[2] = std::max(metadata->sourcePeakNits, 1.0f);
-    constants.hdr10PlusA[3] = std::clamp(metadata->kneePointX, 0.0001f, 0.9999f);
-    constants.hdr10PlusB[0] = std::clamp(metadata->kneePointY, 0.0001f, 0.9999f);
-    constants.hdr10PlusB[1] = static_cast<float>(std::min<int>(metadata->anchorCount, 15));
-    constants.hdr10PlusB[2] = std::max(metadata->saturationWeight, 0.0f);
-    for (std::size_t index = 0; index < std::size(constants.hdr10PlusCurve); ++index) {
-        constants.hdr10PlusCurve[index] = SampleHdr10PlusBezier(
-            *metadata, static_cast<float>(index) /
-                static_cast<float>(std::size(constants.hdr10PlusCurve) - 1));
-    }
+    constants.padding = 0.0f; // The dynamic map already targets the display.
 }
 
 uint64_t FillHdrToneCurveConstants(float (&packedCurve)[20],
@@ -356,7 +329,7 @@ void FillInterpolationDisplayEndpoint(
     if (hdrInput) {
         // Dynamic metadata is deliberately internalized per endpoint. The
         // generated frame has no meaningful ST 2094-40 payload of its own.
-        FillHdr10PlusConstants(constants, frame);
+        FillHdr10PlusConstants(constants, frame, &mapping.dynamicHdr[endpoint]);
         FillHdrToneCurveConstants(constants.hdrToneCurve, constants.padding,
                                   frame, settings, hdrOutput, true);
     }
@@ -373,12 +346,6 @@ void FillInterpolationDisplayEndpoint(
     std::copy(std::begin(constants.hdr10PlusA),
               std::end(constants.hdr10PlusA),
               std::begin(mapping.hdr10PlusA[endpoint]));
-    std::copy(std::begin(constants.hdr10PlusB),
-              std::end(constants.hdr10PlusB),
-              std::begin(mapping.hdr10PlusB[endpoint]));
-    std::copy(std::begin(constants.hdr10PlusCurve),
-              std::end(constants.hdr10PlusCurve),
-              &mapping.hdr10PlusCurve[endpoint][0][0]);
     std::copy(std::begin(constants.hdrToneCurve),
               std::end(constants.hdrToneCurve),
               &mapping.hdrToneCurve[endpoint][0][0]);
@@ -1819,20 +1786,20 @@ bool D3D12VideoRenderer::CreatePipeline() {
     range.NumDescriptors = 4;
     range.BaseShaderRegister = 0;
     range.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-    D3D12_ROOT_PARAMETER parameters[3]{};
+    D3D12_ROOT_PARAMETER parameters[4]{};
     parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[0].DescriptorTable.NumDescriptorRanges = 1;
     parameters[0].DescriptorTable.pDescriptorRanges = &range;
     parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     parameters[1].Constants.ShaderRegister = 0;
-    // 60 DWORDs plus the SRV table (1) and root CBV (2) stay within D3D12's
-    // 64-DWORD root-signature limit.
-    parameters[1].Constants.Num32BitValues = 60;
+    parameters[1].Constants.Num32BitValues = sizeof(CompositionConstants) / sizeof(UINT);
     parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
     parameters[2].Descriptor.ShaderRegister = 1;
     parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    parameters[3] = parameters[2];
+    parameters[3].Descriptor.ShaderRegister = 2;
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
     sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -1864,7 +1831,9 @@ Output main(uint id : SV_VertexID) {
     o.position = float4(o.uv * float2(2, -2) + float2(-1, 1), 0, 1);
     return o;
 })";
-    const std::string pixelShader = std::string(kYuvSamplingHlsl) + std::string(R"(
+    const std::string dynamicShader = std::string(
+        "cbuffer DynamicMapping : register(b2) { float4 dynamicHdr[1][3][20]; };\n") + kHdr10PlusHlsl;
+    const std::string pixelShader = dynamicShader + std::string(kYuvSamplingHlsl) + std::string(R"(
 Texture2DArray<float> sourceY : register(t0);
 Texture2DArray<float2> sourceUv : register(t1);
 Texture2DArray<float> enhancementY : register(t2);
@@ -1876,8 +1845,6 @@ cbuffer CompositionConstants : register(b0) {
     uint4 modes;
     float4 tone;
     float4 hdr10PlusA;
-    float4 hdr10PlusB;
-    float4 hdr10PlusCurve[4];
     float4 hdrToneCurve[5];
 };
 float3 pq_to_nits(float3 v) {
@@ -1928,24 +1895,6 @@ float3 sdr_tone_map_nits(float3 nits,float sourcePeak,float3 weights) {
     float mapped=knee+shoulder*log(1.0+(working-knee)/shoulder)/
         max(log(1.0+(peak-knee)/shoulder),0.0001);
     return nits*(min(mapped,target)/luma);
-}
-float hdr10plus_curve(float t) {
-    float position=saturate(t)*15.0; int lower=clamp((int)floor(position),0,14);
-    int upper=lower+1;
-    float a=hdr10PlusCurve[lower/4][lower%4];
-    float b=hdr10PlusCurve[upper/4][upper%4];
-    return lerp(a,b,position-lower);
-}
-float3 apply_hdr10plus(float3 sourceNits) {
-    if(hdr10PlusA.x<0.5) return max(sourceNits,0.0);
-    float3 nits=max(sourceNits,0.0); float maxRgb=max(nits.r,max(nits.g,nits.b));
-    if(maxRgb<=0.0001) return nits;
-    float x=saturate(maxRgb/max(hdr10PlusA.z,1.0));
-    float kx=hdr10PlusA.w,ky=hdr10PlusB.x;
-    float y=x<=kx?x*ky/kx:ky+(1.0-ky)*hdr10plus_curve((x-kx)/(1.0-kx));
-    float mappedMax=y*max(hdr10PlusA.y,1.0); float3 mapped=nits*(mappedMax/maxRgb);
-    float luma=max(dot(mapped,float3(0.2627,0.6780,0.0593)),0.0);
-    return max(luma.xxx+(mapped-luma.xxx)*max(hdr10PlusB.z,0.0),0.0);
 }
 float2 hdr_curve_point(int index) {
     float4 pairs=hdrToneCurve[index/2];
@@ -2052,14 +2001,14 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     if (doviSignalMeta[0].x>0.5 || modes.z == 2) linearNits = pq_to_nits(encoded);
     else if (modes.z == 3) linearNits = hlg_to_nits(encoded);
     else linearNits = pow(saturate(encoded), 2.2) * 80.0;
-    linearNits=apply_hdr10plus(linearNits);
+    if(hdr10PlusA.x>0.5) linearNits=dynamic_map(0,uv,linearNits);
     // L2/L3/L8 are per-frame creative trims, not an SDR-only tone map. Apply
     // them before either the SDR roll-off or the HDR10 PQ conversion so CMv4
     // scene changes remain visible in both output modes.
     if (doviSignalMeta[0].x>0.5) linearNits=dovi_apply_display_trim(0,linearNits,tone.z);
     linearNits=apply_hdr_tone_curve(linearNits);
     linearNits=apply_hdr_display_mapping(linearNits);
-    if (tone.x < 0.5 && (doviSignalMeta[0].x>0.5 || modes.z == 2 || modes.z == 3))
+    if (hdr10PlusA.x<0.5 && tone.x < 0.5 && (doviSignalMeta[0].x>0.5 || modes.z == 2 || modes.z == 3))
         linearNits=sdr_tone_map_nits(linearNits,tone.y,
             canonical2020?float3(0.2627,0.6780,0.0593):float3(0.2126,0.7152,0.0722));
     if (tone.x >= 0.5) {
@@ -2070,7 +2019,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     return float4(linear_to_srgb(max(linearNits,0.0)/100.0),1.0);
 })";
     doviPixelShaderSource_ = pixelShader;
-    const std::string basePixelShader = std::string(kYuvSamplingHlsl) + R"(
+    const std::string basePixelShader = dynamicShader + std::string(kYuvSamplingHlsl) + R"(
 Texture2DArray<float> sourceY : register(t0);
 Texture2DArray<float2> sourceUv : register(t1);
 SamplerState linearClamp : register(s0);
@@ -2080,8 +2029,6 @@ cbuffer CompositionConstants : register(b0) {
     uint4 modes;
     float4 tone;
     float4 hdr10PlusA;
-    float4 hdr10PlusB;
-    float4 hdr10PlusCurve[4];
     float4 hdrToneCurve[5];
 };
 float3 pq_to_nits(float3 v) {
@@ -2139,21 +2086,6 @@ float3 sdr_tone_map_nits(float3 nits,float sourcePeak,float3 weights) {
         max(log(1.0+(peak-knee)/shoulder),0.0001);
     return nits*(min(mapped,target)/luma);
 }
-float hdr10plus_curve(float t) {
-    float position=saturate(t)*15.0; int lower=clamp((int)floor(position),0,14),upper=lower+1;
-    float a=hdr10PlusCurve[lower/4][lower%4],b=hdr10PlusCurve[upper/4][upper%4];
-    return lerp(a,b,position-lower);
-}
-float3 apply_hdr10plus(float3 sourceNits) {
-    if(hdr10PlusA.x<0.5) return max(sourceNits,0.0);
-    float3 nits=max(sourceNits,0.0); float maxRgb=max(nits.r,max(nits.g,nits.b));
-    if(maxRgb<=0.0001) return nits;
-    float x=saturate(maxRgb/max(hdr10PlusA.z,1.0)),kx=hdr10PlusA.w,ky=hdr10PlusB.x;
-    float y=x<=kx?x*ky/kx:ky+(1.0-ky)*hdr10plus_curve((x-kx)/(1.0-kx));
-    float3 mapped=nits*(y*max(hdr10PlusA.y,1.0)/maxRgb);
-    float luma=max(dot(mapped,float3(0.2627,0.6780,0.0593)),0.0);
-    return max(luma.xxx+(mapped-luma.xxx)*max(hdr10PlusB.z,0.0),0.0);
-}
 float2 hdr_curve_point(int index) {
     float4 pairs=hdrToneCurve[index/2];
     return (index&1)==0?pairs.xy:pairs.zw;
@@ -2205,10 +2137,10 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     float3 linearNits = modes.z == 2 ? pq_to_nits(encoded) :
                         (modes.z == 3 ? hlg_to_nits(encoded) :
                          pow(saturate(encoded), 2.2) * 80.0);
-    linearNits=apply_hdr10plus(linearNits);
+    if(hdr10PlusA.x>0.5) linearNits=dynamic_map(0,uv,linearNits);
     linearNits=apply_hdr_tone_curve(linearNits);
     linearNits=apply_hdr_display_mapping(linearNits);
-    if (tone.x < 0.5 && (modes.z == 2 || modes.z == 3))
+    if (hdr10PlusA.x<0.5 && tone.x < 0.5 && (modes.z == 2 || modes.z == 3))
         linearNits=sdr_tone_map_nits(linearNits,tone.y,
             (modes.w&2)!=0?float3(0.2627,0.6780,0.0593):float3(0.2126,0.7152,0.0722));
     bool canonical2020=(modes.w&2)!=0;
@@ -2219,7 +2151,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     if (canonical2020) linearNits=rec2020_to_scrgb(linearNits);
     return float4(linear_to_srgb(max(linearNits,0.0)/100.0),1.0);
 })";
-    const std::string rgbPixelShader = std::string(R"(
+    const std::string rgbPixelShader = dynamicShader + std::string(R"(
 Texture2D<float4> source : register(t0);
 SamplerState linearClamp : register(s0);
 cbuffer CompositionConstants : register(b0) {
@@ -2228,8 +2160,6 @@ cbuffer CompositionConstants : register(b0) {
     uint4 modes;
     float4 tone;
     float4 hdr10PlusA;
-    float4 hdr10PlusB;
-    float4 hdr10PlusCurve[4];
     float4 hdrToneCurve[5];
 };
 float3 pq_to_nits(float3 v) {
@@ -2285,21 +2215,6 @@ float3 sdr_tone_map_nits(float3 nits,float sourcePeak) {
     float mapped=knee+shoulder*log(1.0+(working-knee)/shoulder)/
         max(log(1.0+(peak-knee)/shoulder),0.0001);
     return nits*(min(mapped,target)/luma);
-}
-float hdr10plus_curve(float t) {
-    float position=saturate(t)*15.0; int lower=clamp((int)floor(position),0,14),upper=lower+1;
-    float a=hdr10PlusCurve[lower/4][lower%4],b=hdr10PlusCurve[upper/4][upper%4];
-    return lerp(a,b,position-lower);
-}
-float3 apply_hdr10plus(float3 sourceNits) {
-    if(hdr10PlusA.x<0.5) return max(sourceNits,0.0);
-    float3 nits=max(sourceNits,0.0); float maxRgb=max(nits.r,max(nits.g,nits.b));
-    if(maxRgb<=0.0001) return nits;
-    float x=saturate(maxRgb/max(hdr10PlusA.z,1.0)),kx=hdr10PlusA.w,ky=hdr10PlusB.x;
-    float y=x<=kx?x*ky/kx:ky+(1.0-ky)*hdr10plus_curve((x-kx)/(1.0-kx));
-    float3 mapped=nits*(y*max(hdr10PlusA.y,1.0)/maxRgb);
-    float luma=max(dot(mapped,float3(0.2627,0.6780,0.0593)),0.0);
-    return max(luma.xxx+(mapped-luma.xxx)*max(hdr10PlusB.z,0.0),0.0);
 }
 float2 hdr_curve_point(int index) {
     float4 pairs=hdrToneCurve[index/2];
@@ -2357,14 +2272,15 @@ float4 main(float4 position : SV_POSITION,float2 uv : TEXCOORD0) : SV_Target {
         return float4(linear_to_srgb(max(nits,0.0)/100.0),1.0);
     }
     if(modes.z==2) {
-        float3 nits=apply_hdr10plus(pq_to_nits(encoded));
+        float3 nits=pq_to_nits(encoded);
+        if(hdr10PlusA.x>0.5) nits=dynamic_map(0,uv,nits);
         if(doviSignalMeta[0].x>0.5)
             nits=dovi_apply_display_trim(0,nits,tone.z);
         nits=apply_hdr_tone_curve(nits);
         nits=apply_hdr_display_mapping(nits);
         if(tone.x>=0.5)
             return float4(nits_to_pq(max(nits,0.0)),1.0);
-        nits=rec2020_to_rec709(sdr_tone_map_nits(nits,tone.y));
+        nits=rec2020_to_rec709(hdr10PlusA.x>0.5?nits:sdr_tone_map_nits(nits,tone.y));
         return float4(linear_to_srgb(max(nits,0.0)/100.0),1.0);
     }
     if(modes.z==4) {
@@ -2760,7 +2676,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
         return false;
     }
     const UINT64 constantBytes =
-        (sizeof(DoviShaderConstantsPair) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+        (kDynamicOffset + sizeof(Hdr10PlusMap) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
         ~(static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT) - 1);
     D3D12_HEAP_PROPERTIES uploadHeap{};
     uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -3130,7 +3046,8 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
     const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         frame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
-    FillHdr10PlusConstants(constants, frame);
+    FillHdr10PlusConstants(constants, frame,
+        static_cast<uint8_t*>(doviConstantMappings_[backBufferIndex]) + kDynamicOffset);
     const uint64_t hdrToneCurveFingerprint = FillHdrToneCurveConstants(
         constants.hdrToneCurve, constants.padding, frame, videoSettings_, hdrOutput,
         fixedInterpolationDisplayDomain);
@@ -3147,7 +3064,9 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
     DoviShaderConstantsPair doviConstants{};
     std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants,
                 sizeof(doviConstants));
-    commandList_->SetGraphicsRoot32BitConstants(1, 60, &constants, 0);
+    commandList_->SetGraphicsRootConstantBufferView(3,
+        doviConstantBuffers_[backBufferIndex]->GetGPUVirtualAddress() + kDynamicOffset);
+    commandList_->SetGraphicsRoot32BitConstants(1, sizeof(constants) / sizeof(UINT), &constants, 0);
     commandList_->SetGraphicsRootConstantBufferView(
         2, doviConstantBuffers_[backBufferIndex]->GetGPUVirtualAddress());
     commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3355,7 +3274,8 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
     const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         frame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
-    FillHdr10PlusConstants(constants, frame);
+    FillHdr10PlusConstants(constants, frame,
+        static_cast<uint8_t*>(doviConstantMappings_[backBufferIndex]) + kDynamicOffset);
     const uint64_t hdrToneCurveFingerprint = FillHdrToneCurveConstants(
         constants.hdrToneCurve, constants.padding, frame, videoSettings_, hdrOutput,
         fixedInterpolationDisplayDomain);
@@ -3420,7 +3340,9 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
     }
     std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants,
                 sizeof(doviConstants));
-    commandList_->SetGraphicsRoot32BitConstants(1, 60, &constants, 0);
+    commandList_->SetGraphicsRootConstantBufferView(3,
+        doviConstantBuffers_[backBufferIndex]->GetGPUVirtualAddress() + kDynamicOffset);
+    commandList_->SetGraphicsRoot32BitConstants(1, sizeof(constants) / sizeof(UINT), &constants, 0);
     commandList_->SetGraphicsRootConstantBufferView(
         2, doviConstantBuffers_[backBufferIndex]->GetGPUVirtualAddress());
     commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3848,7 +3770,8 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
     constants.padding = InitialHdrProcessingFlags(
         renderFrame, videoSettings_, hdrOutput, fixedInterpolationDisplayDomain);
-    FillHdr10PlusConstants(constants, renderFrame);
+    FillHdr10PlusConstants(constants, renderFrame,
+        static_cast<uint8_t*>(doviConstantMappings_[backBufferIndex]) + kDynamicOffset);
     const uint64_t hdrToneCurveFingerprint = FillHdrToneCurveConstants(
         constants.hdrToneCurve, constants.padding, renderFrame, videoSettings_, hdrOutput,
         fixedInterpolationDisplayDomain);
@@ -3857,7 +3780,9 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
         loggedHdrToneCurveFingerprint_ = hdrToneCurveFingerprint;
         Log(LogLevel::Info, L"HDR custom tone curve active pipeline=yuv");
     }
-    commandList_->SetGraphicsRoot32BitConstants(1, 60, &constants, 0);
+    commandList_->SetGraphicsRootConstantBufferView(3,
+        doviConstantBuffers_[backBufferIndex]->GetGPUVirtualAddress() + kDynamicOffset);
+    commandList_->SetGraphicsRoot32BitConstants(1, sizeof(constants) / sizeof(UINT), &constants, 0);
     float doviSignal = 0.0f;
     if (requiresDolbyVisionPipeline) {
         DoviShaderConstantsPair doviConstants{};
@@ -4121,9 +4046,14 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         }
         return;
     }
-    if (IsDolbyVisionSceneBoundary(FrameDolbyVisionMetadata(frame))) {
+    // Never synthesize a frame across a change of HDR10+ transform.
+    const auto dynamicKey = [](const NativeVideoFrame& f) {
+        return UseHdr10PlusMapping(f.hdr10Plus.get(), FrameDolbyVisionMetadata(f) != nullptr)
+            ? f.hdr10Plus->fingerprint : uint64_t{0};
+    };
+    if (IsDolbyVisionSceneBoundary(FrameDolbyVisionMetadata(frame)) || dynamicKey(first) != dynamicKey(frame)) {
         Log(LogLevel::Info,
-            L"frame interpolation scene boundary source=dolby_vision_scene_refresh "
+            L"frame interpolation scene boundary source=dynamic_metadata "
             L"left_pts_ms=" + std::to_wstring(first.pts.count()) +
             L" right_pts_ms=" + std::to_wstring(frame.pts.count()));
         {
@@ -5336,7 +5266,8 @@ bool D3D12VideoRenderer::RenderLastFrame() {
 
 bool D3D12VideoRenderer::SetHdrOutputState(const NativeVideoFrame& frame,
                                            const bool enabled) {
-    const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled;
+    const bool fixedInterpolationDisplayDomain = videoSettings_.frameInterpolationEnabled ||
+        UseHdr10PlusMapping(frame.hdr10Plus.get(), FrameDolbyVisionMetadata(frame) != nullptr);
     bool active = enabled && hdr10ColorSpaceSupported_;
     const DXGI_COLOR_SPACE_TYPE desiredColorSpace = active
         ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020

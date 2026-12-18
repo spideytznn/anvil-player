@@ -9,6 +9,7 @@
 #include "AnvilPlayer/App/color_metadata_util.h"
 #include "AnvilPlayer/App/display_hdr.h"
 #include "AnvilPlayer/App/dovi_packet_splitter.h"
+#include "AnvilPlayer/App/hdr10plus_mapping.h"
 #include "AnvilPlayer/App/emby_report_relay.h"
 #include "AnvilPlayer/App/frame_interpolation_policy.h"
 #include "AnvilPlayer/App/playback_timing_math.h"
@@ -1244,6 +1245,19 @@ void TestHdr10PlusFrameMetadataExtraction() {
     assert(metadata->anchorCount == 2);
     assert(anvil::app::UseHdr10PlusMapping(metadata.get(), false));
     assert(!anvil::app::UseHdr10PlusMapping(metadata.get(), true));
+    const auto verifyMap = [](const anvil::app::Hdr10PlusFrameMetadata& hdr, float target) {
+        const auto map = anvil::app::BuildHdr10PlusMap(hdr, target, 1920, 1080);
+        const auto& values = map.window[0];
+        float last = 0;
+        for (int i = 0; i < 64; ++i) {
+            const float x = values[4 + i/4][i%4];
+            assert(std::isfinite(x) && x >= last && x*x <= target + 0.01f);
+            last = x;
+        }
+        assert(last * last >= std::min(target, hdr.sourcePeakNits) - 0.1f);
+        return values[12][0];
+    };
+    assert(verifyMap(*metadata, 100.0f) < verifyMap(*metadata, 1000.0f));
     AssertNear(metadata->targetedPeakNits, 1000.0f);
     assert(std::abs(metadata->sourcePeakNits - 1000.0f) < 0.01f);
     assert(std::abs(metadata->averageMaxRgbNits - 300.0f) < 0.01f);
@@ -1260,6 +1274,17 @@ void TestHdr10PlusFrameMetadataExtraction() {
     assert(!generated->toneMappingPresent);
     assert(generated->anchorCount == 0);
     assert(anvil::app::UseHdr10PlusMapping(generated.get(), false));
+    verifyMap(*generated, 400.0f);
+    source->num_windows = 2;
+    source->params[1] = transform;
+    source->params[1].semimajor_axis_external_ellipse = 40;
+    source->params[1].semiminor_axis_external_ellipse = 20;
+    source->params[1].center_of_ellipse_x = 400;
+    const auto multi = anvil::app::ExtractHdr10PlusMetadata(frame);
+    assert(multi->regions[0].valid);
+    const auto map = anvil::app::BuildHdr10PlusMap(*multi, 400, 1920, 1080);
+    assert(map.window[1][2][0] == 400.0f && map.window[2][0][0] == 0.0f);
+    source->num_windows = 1;
     assert(!anvil::app::UseHdr10PlusMapping(nullptr, false));
 
     transform.maxscl[0] = AVRational{0, 1};

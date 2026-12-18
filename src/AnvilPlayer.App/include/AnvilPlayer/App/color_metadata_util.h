@@ -25,11 +25,9 @@ struct AVFrame;
 
 namespace anvil::app {
 
-struct Hdr10PlusFrameMetadata {
+struct Hdr10PlusWindow {
     bool valid = false;
     bool toneMappingPresent = false;
-    std::uint8_t applicationVersion = 0;
-    std::uint8_t numWindows = 0;
     std::uint8_t anchorCount = 0;
     float targetedPeakNits = 0.0f;
     float sourcePeakNits = 0.0f;
@@ -38,6 +36,17 @@ struct Hdr10PlusFrameMetadata {
     float kneePointY = 0.0f;
     float saturationWeight = 1.0f;
     std::array<float, 15> bezierAnchors{};
+    std::array<float, 4> bounds{0, 0, 1, 1};
+    float centerX = 0, centerY = 0;
+    float innerRadius = 0, majorRadius = 0, minorRadius = 0;
+    float angle = 0;
+    bool layering = false;
+};
+
+struct Hdr10PlusFrameMetadata : Hdr10PlusWindow {
+    std::uint8_t applicationVersion = 0;
+    std::uint8_t numWindows = 0;
+    std::array<Hdr10PlusWindow, 2> regions{};
     std::uint64_t fingerprint = 0;
 };
 

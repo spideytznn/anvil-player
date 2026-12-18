@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnvilPlayer/App/d3d12_frame_graph.h"
+#include "AnvilPlayer/App/hdr10plus_mapping.h"
 #include "AnvilPlayer/App/d3d12_dolby_vision.h"
 #include "AnvilPlayer/App/ffmpeg_video_decoder.h"
 #include "AnvilPlayer/App/frame_interpolation_policy.h"
@@ -46,12 +47,11 @@ struct InterpolationDisplayMappingPair {
     float tone[2][4]{};
     float options[2][4]{};
     float hdr10PlusA[2][4]{};
-    float hdr10PlusB[2][4]{};
-    float hdr10PlusCurve[2][4][4]{};
+    Hdr10PlusMap dynamicHdr[2]{};
     float hdrToneCurve[2][5][4]{};
 };
 
-static_assert(sizeof(InterpolationDisplayMappingPair) == 26 * 4 * sizeof(float));
+static_assert(sizeof(InterpolationDisplayMappingPair) == 136 * 4 * sizeof(float));
 
 struct SceneChangeProbe {
     Microsoft::WRL::ComPtr<ID3D12Resource> readback;

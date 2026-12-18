@@ -95,6 +95,7 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
     <ClCompile Include="src\system_dolby_vision_player.cpp" />
     <ClCompile Include="src\string_util.cpp" />
     <ClCompile Include="src\color_metadata_util.cpp" />
+    <ClCompile Include="src\hdr10plus_mapping.cpp" />
     <ClCompile Include="src\subtitle_util.cpp" />
     <ClCompile Include="src\ui_draw.cpp" />
     <ClCompile Include="src\wasapi_audio_player.cpp" />
@@ -110,6 +111,7 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
     <ClInclude Include="include\AnvilPlayer\App\emby_report_relay.h" />
     <ClInclude Include="include\AnvilPlayer\App\color_math.h" />
     <ClInclude Include="include\AnvilPlayer\App\color_metadata_util.h" />
+    <ClInclude Include="include\AnvilPlayer\App\hdr10plus_mapping.h" />
     <ClInclude Include="include\AnvilPlayer\App\d3d12_video_renderer.h" />
     <ClInclude Include="include\AnvilPlayer\App\d3d12_dolby_vision.h" />
     <ClInclude Include="include\AnvilPlayer\App\d3d12_frame_graph.h" />

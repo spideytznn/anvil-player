@@ -204,52 +204,49 @@ VideoColorMetadata MergeFrameColorMetadata(const AVFrame* frame, const VideoColo
     return metadata;
 }
 
-std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVFrame* frame) {
-    const AVFrameSideData* sideData = frame
-                                          ? av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)
-                                          : nullptr;
-    if (!sideData || !sideData->data || sideData->size < sizeof(AVDynamicHDRPlus)) return {};
-
-    const auto* source = reinterpret_cast<const AVDynamicHDRPlus*>(sideData->data);
-    if (source->num_windows == 0 || source->num_windows > 3) return {};
-
-    const AVHDRPlusColorTransformParams& transform = source->params[0];
-    auto metadata = std::make_shared<Hdr10PlusFrameMetadata>();
-    metadata->applicationVersion = source->application_version;
-    metadata->numWindows = source->num_windows;
+static void ParseHdrWindow(const AVDynamicHDRPlus* source, const std::size_t index,
+                           Hdr10PlusWindow* metadata, const AVFrame* frame) {
+    const auto& transform = source->params[index];
+    if (index) {
+        const auto coord = [](AVRational v, int extent) {
+            const double n = RationalToDouble(v);
+            return static_cast<float>(std::clamp(n > 1 ? n / std::max(extent - 1, 1) : n, 0.0, 1.0));
+        };
+        metadata->bounds = {coord(transform.window_upper_left_corner_x, frame->width),
+                            coord(transform.window_upper_left_corner_y, frame->height),
+                            coord(transform.window_lower_right_corner_x, frame->width),
+                            coord(transform.window_lower_right_corner_y, frame->height)};
+        metadata->centerX = transform.center_of_ellipse_x;
+        metadata->centerY = transform.center_of_ellipse_y;
+        metadata->innerRadius = transform.semimajor_axis_internal_ellipse;
+        metadata->majorRadius = transform.semimajor_axis_external_ellipse;
+        metadata->minorRadius = transform.semiminor_axis_external_ellipse;
+        metadata->angle = transform.rotation_angle * 0.01745329252f;
+        metadata->layering = transform.overlap_process_option == AV_HDR_PLUS_OVERLAP_PROCESS_LAYERING;
+        if (metadata->majorRadius <= 0 || metadata->minorRadius <= 0 ||
+            metadata->innerRadius > metadata->majorRadius) return;
+    }
     metadata->targetedPeakNits = static_cast<float>(RationalToDouble(
         source->targeted_system_display_maximum_luminance));
     const double maxSclRed = RationalToDouble(transform.maxscl[0]);
     const double maxSclGreen = RationalToDouble(transform.maxscl[1]);
     const double maxSclBlue = RationalToDouble(transform.maxscl[2]);
     double maxRgb = std::max({maxSclRed, maxSclGreen, maxSclBlue});
-    double normalizedSourcePeak = 0.0;
-    if (maxRgb > 0.0) {
-        // SMPTE ST 2094-40 Annex B defines SMC as max(MaxSCL). Per-channel
-        // luma weighting underestimates saturated highlights and can make the
-        // display adaptation believe a scene is much dimmer than it is.
-        normalizedSourcePeak = maxRgb;
-        metadata->averageMaxRgbNits = static_cast<float>(
-            std::max(0.0, RationalToDouble(transform.average_maxrgb)) * 10000.0);
-    } else {
-        for (std::size_t index = 0;
-             index < std::min<std::uint8_t>(transform.num_distribution_maxrgb_percentiles, 15);
-             ++index) {
-            maxRgb = std::max(maxRgb, RationalToDouble(transform.distribution_maxrgb[index].percentile));
+    if (maxRgb <= 0.0) {
+        for (int i = 0; i < std::min<int>(transform.num_distribution_maxrgb_percentiles, 15); ++i) {
+            maxRgb = std::max(maxRgb, RationalToDouble(transform.distribution_maxrgb[i].percentile));
         }
-        normalizedSourcePeak = maxRgb;
-        metadata->averageMaxRgbNits = static_cast<float>(
-            std::max(0.0, RationalToDouble(transform.average_maxrgb)) * 10000.0);
     }
+    metadata->averageMaxRgbNits = static_cast<float>(RationalToDouble(transform.average_maxrgb) * 10000.0);
     metadata->sourcePeakNits = static_cast<float>(
-        std::clamp(normalizedSourcePeak * 10000.0, 0.0, 10000.0));
+        std::clamp(maxRgb * 10000.0, 0.0, 10000.0));
     metadata->toneMappingPresent = transform.tone_mapping_flag != 0;
     metadata->kneePointX = static_cast<float>(RationalToDouble(transform.knee_point_x));
     metadata->kneePointY = static_cast<float>(RationalToDouble(transform.knee_point_y));
     metadata->anchorCount = std::min<std::uint8_t>(transform.num_bezier_curve_anchors, 15);
-    for (std::size_t index = 0; index < metadata->anchorCount; ++index) {
-        metadata->bezierAnchors[index] = static_cast<float>(
-            std::clamp(RationalToDouble(transform.bezier_curve_anchors[index]), 0.0, 1.0));
+    for (std::size_t i = 0; i < metadata->anchorCount; ++i) {
+        metadata->bezierAnchors[i] = static_cast<float>(
+            std::clamp(RationalToDouble(transform.bezier_curve_anchors[i]), 0.0, 1.0));
     }
     if (transform.color_saturation_mapping_flag != 0) {
         metadata->saturationWeight = static_cast<float>(
@@ -259,6 +256,7 @@ std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVF
     const bool validExplicitCurve = metadata->toneMappingPresent &&
                                     metadata->kneePointX > 0.0f && metadata->kneePointX < 1.0f &&
                                     metadata->kneePointY > 0.0f && metadata->kneePointY < 1.0f;
+    if (!validExplicitCurve && metadata->targetedPeakNits <= 0.0f) metadata->targetedPeakNits = metadata->sourcePeakNits;
     const bool validPeaks = metadata->targetedPeakNits > 0.0f && metadata->sourcePeakNits > 0.0f;
     if (!validExplicitCurve && validPeaks) {
         metadata->toneMappingPresent = false;
@@ -277,7 +275,24 @@ std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVF
     metadata->valid = source->application_version <= 1 && validPeaks &&
                       metadata->kneePointX > 0.0f && metadata->kneePointX < 1.0f &&
                       metadata->kneePointY > 0.0f && metadata->kneePointY < 1.0f;
+}
 
+std::shared_ptr<const Hdr10PlusFrameMetadata> ExtractHdr10PlusMetadata(const AVFrame* frame) {
+    const AVFrameSideData* sideData = frame
+                                          ? av_frame_get_side_data(frame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS)
+                                          : nullptr;
+    if (!sideData || !sideData->data || sideData->size < sizeof(AVDynamicHDRPlus)) return {};
+
+    const auto* source = reinterpret_cast<const AVDynamicHDRPlus*>(sideData->data);
+    if (source->num_windows == 0 || source->num_windows > 3) return {};
+
+    auto metadata = std::make_shared<Hdr10PlusFrameMetadata>();
+    metadata->applicationVersion = source->application_version;
+    metadata->numWindows = source->num_windows;
+    ParseHdrWindow(source, 0, metadata.get(), frame);
+    for (int i = 1; i < metadata->numWindows; ++i) {
+        ParseHdrWindow(source, i, &metadata->regions[i - 1], frame);
+    }
     std::uint64_t hash = 1469598103934665603ull;
     for (std::size_t index = 0; index < sideData->size; ++index) {
         hash ^= sideData->data[index];
