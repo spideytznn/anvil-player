@@ -1,12 +1,17 @@
 param(
     [string]$Configuration = 'Release',
     [string]$Platform = 'x64',
-    [string]$Version = '1.0'
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$versionHeader = Get-Content -Raw -LiteralPath (Join-Path $root 'src\AnvilPlayer.App\include\AnvilPlayer\App\app_update.h')
+if ($versionHeader -notmatch 'kAppVersion\[\] = L"(\d+\.\d+\.\d+)";') { throw 'Missing app version' }
+$appVersion = $Matches[1]
+if (!$Version) { $Version = $appVersion }
+if ($Version -cne $appVersion) { throw "Installer $Version does not match kAppVersion $appVersion" }
 
 function Find-MSBuild {
     $candidates = @()

@@ -46,6 +46,8 @@ constexpr UINT kRenderThreadStoppedMessage = WM_APP + 12;
 constexpr UINT kRenderInitializationCompleteMessage = WM_APP + 13;
 constexpr UINT kRenderDeviceLostMessage = WM_APP + 15;
 constexpr UINT kAssrtSubtitleResultMessage = WM_APP + 16;
+constexpr UINT kAppUpdateMessage = WM_APP + 17;
+constexpr UINT kLaunchUpdateMessage = WM_APP + 18;
 
 // DWM attribute constants for window chrome customization.
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;

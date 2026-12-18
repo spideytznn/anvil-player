@@ -193,6 +193,13 @@ struct WebUiHost::Impl {
             return S_OK;
         }
 
+        // Only the packaged UI can issue native commands, including updates.
+        LPWSTR rawSource = nullptr;
+        if (FAILED(args->get_Source(&rawSource)) || !rawSource) return S_OK;
+        std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> sourceOwner(rawSource, &CoTaskMemFree);
+        const std::wstring_view source(rawSource);
+        if (source.substr(0, source.find(L'#')) != kWebUiBaseUrl) return S_OK;
+
         LPWSTR rawJson = nullptr;
         if (FAILED(args->get_WebMessageAsJson(&rawJson)) || !rawJson) {
             return S_OK;

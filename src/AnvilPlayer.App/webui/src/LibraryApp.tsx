@@ -1,3 +1,4 @@
+import { UpdateNotice, UpdatePanel } from './library/AppUpdates'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react'
 import {
   Activity,
@@ -2120,6 +2121,7 @@ function LibrarySettingsPage(props: {
 
   return (
     <section className="library-settings-page">
+      <UpdatePanel language={props.language} />
 
       <section className="library-settings-panel library-language-panel">
         <div className="library-settings-panel-title">
@@ -5736,6 +5738,7 @@ export default function LibraryApp(): JSX.Element {
 
   return (
     <div className="library-window" ref={scrollFadeRootRef}>
+      <UpdateNotice language={language} hidden={sourceSetupMode === 'settings'} onOpen={openSettings} />
       {customTitleBarEnabled ? <header
         className="library-window-titlebar"
         onPointerDown={(event) => {

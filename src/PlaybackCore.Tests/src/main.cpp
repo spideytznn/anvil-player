@@ -1,5 +1,6 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <roapi.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <wrl/client.h>
@@ -7,6 +8,7 @@
 #include "AnvilPlayer/Playback/PlayerController.h"
 #include "AnvilPlayer/Playback/PlaybackPlan.h"
 #include "AnvilPlayer/App/color_metadata_util.h"
+#include "AnvilPlayer/App/app_update.h"
 #include "AnvilPlayer/App/display_hdr.h"
 #include "AnvilPlayer/App/dovi_packet_splitter.h"
 #include "AnvilPlayer/App/d3d12_dolby_vision.h"
@@ -48,6 +50,60 @@ using anvil::playback::InMemoryLogSink;
 using anvil::playback::LogLevel;
 
 namespace {
+
+void TestAppUpdates() {
+    using namespace anvil::app;
+    assert(IsNewerStableVersion(L"1.10.0", L"1.9.9"));
+    assert(!IsNewerStableVersion(L"1.10.0", L"1.10.0"));
+    assert(!IsNewerStableVersion(L"1.10.0", L"2.0.0"));
+    for (auto bad : {L"1.2", L"1..3", L"1.2.0-preview.3", L"1.02.0", L"1.2.3.4", L"65536.0.0"}) {
+        assert(!IsNewerStableVersion(bad, L"1.0.0"));
+    }
+
+    const auto hr = RoInitialize(RO_INIT_MULTITHREADED);
+    assert(SUCCEEDED(hr));
+    const std::string json = R"({
+        "tag_name":"v1.10.0","draft":false,"prerelease":false,
+        "assets":[{"state":"uploaded","name":"AnvilPlayer-1.10.0-x64-Setup.exe","size":3,
+        "browser_download_url":"https://github.com/spideytznn/anvil-player/releases/download/v1.10.0/AnvilPlayer-1.10.0-x64-Setup.exe",
+        "digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"}]})";
+    const auto asset = ParseUpdateRelease(json, L"1.9.9");
+    assert(asset && asset->version == L"1.10.0" && asset->bytes == 3);
+    assert(!ParseUpdateRelease(json, L"1.10.0"));
+    assert(!ParseUpdateRelease(R"({"draft":false,"prerelease":true})", L"1.0.0"));
+    assert(!ParseUpdateRelease(R"({"draft":true})", L"1.0.0"));
+    for (std::string key : {"github.com", "sha256", "uploaded", "x64-Setup", "v1.10.0"}) {
+        auto invalid = json;
+        invalid.replace(invalid.find(key), key.size(), "invalid");
+        bool rejected = false;
+        try {
+            ParseUpdateRelease(invalid, L"1.9.9");
+        } catch (...) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+    if (SUCCEEDED(hr)) RoUninitialize();
+
+    const auto path = std::filesystem::temp_directory_path() /
+        (L"anvil-update-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE | GENERIC_READ, 0, nullptr,
+        CREATE_NEW, FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    assert(file != INVALID_HANDLE_VALUE);
+    DWORD written = 0;
+    const auto ok = WriteFile(file, "abc", 3, &written, nullptr);
+    assert(ok && written == 3 && VerifyUpdateHandle(file, *asset));
+    auto wrong = *asset;
+    wrong.bytes++;
+    assert(!VerifyUpdateHandle(file, wrong));
+    wrong = *asset;
+    wrong.sha256.front() = L'0';
+    assert(!VerifyUpdateHandle(file, wrong));
+    std::stop_source cancel;
+    cancel.request_stop();
+    assert(!VerifyUpdateHandle(file, *asset, cancel.get_token()));
+    CloseHandle(file);
+}
 
 void AssertNear(const float actual, const float expected) {
     assert(std::abs(actual - expected) < 0.000001f);
@@ -1408,6 +1464,7 @@ void TestHdr10PlusFrameMetadataExtraction() {
 }  // namespace
 
 int main() {
+    TestAppUpdates();
     TestDisplayHdrRestoresEachOriginalAcrossVideos();
     TestDisplayHdrPartialFailureAndRestoreRetry();
     TestButtonPressRetargetsWithoutJumping();

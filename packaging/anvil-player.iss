@@ -1,7 +1,7 @@
 #define AppName "Anvil Player"
 #define AppPublisher "Anvil"
 #ifndef AppVersion
-#define AppVersion "1.0"
+#error Use scripts/build-installer.ps1 to supply the application version
 #endif
 #define SourceRoot "..\dist\release\staging\AnvilPlayer"
 
@@ -9,6 +9,7 @@
 AppId={{4B6E748C-C7F2-4E4D-8B42-403632385B54}
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 DefaultDirName={autopf}\Anvil Player
 DefaultGroupName=Anvil Player
@@ -78,10 +79,45 @@ Root: HKCU; Subkey: "Software\Classes\.avi\OpenWithProgids"; ValueName: "AnvilPl
 
 [Run]
 Filename: "{app}\AnvilPlayer.App.exe"; Description: "{cm:LaunchProgram,Anvil Player}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\AnvilPlayer.App.exe"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: IsPlayerUpdate
 
 [Code]
 var
   DeleteUserData: Boolean;
+
+function OpenEvent(Access: Cardinal; Inherit: Boolean; Name: String): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SignalEvent(Event: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function CloseEvent(Event: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsPlayerUpdate(): Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:ANVILUPDATE|}') <> '');
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Event: THandle;
+  Attempt: Integer;
+begin
+  Result := '';
+  if not IsPlayerUpdate() then Exit;
+  Event := OpenEvent(2, False, 'Local\AnvilPlayer-Update-' + ExpandConstant('{param:ANVILUPDATE|}'));
+  if Event = 0 then begin
+    Result := 'Unable to contact Anvil Player. Please restart the update.';
+    Exit;
+  end;
+  if not SignalEvent(Event) then Result := 'Unable to request Anvil Player shutdown.';
+  CloseEvent(Event);
+  if Result <> '' then Exit;
+  for Attempt := 1 to 300 do begin
+    if not CheckForMutexes('AnvilPlayer-SingleInstance-Mutex') then Exit;
+    Sleep(100);
+  end;
+  Result := 'Anvil Player is still running. Close it before retrying the update.';
+end;
 
 function ShowUninstallOptions(): Boolean;
 var

@@ -247,7 +247,18 @@ export interface AssrtSubtitleCandidate {
   score: number
 }
 
+export interface AppUpdateState {
+  type: 'appUpdate'
+  current: string
+  latest: string
+  phase: 'idle' | 'current' | 'checking' | 'available' | 'downloading' | 'verifying' | 'cancelling'
+    | 'checkFailed' | 'downloadFailed' | 'ready' | 'installing' | 'installFailed'
+  received: number
+  total: number
+}
+
 export type NativeMessage =
+  | AppUpdateState
   | { type?: 'state'; state?: PlayerState }
   | { type: 'playbackProgress'; progress: Pick<PlayerState, 'positionMs' | 'durationMs' | 'bufferedEndMs' | 'buffering' | 'networkKbps'> }
   | LocalFolderPickResult
@@ -289,6 +300,7 @@ export interface HdrToneCurvePoint {
 }
 
 export type NativeCommand =
+  | { type: 'command'; command: 'appUpdate'; action: 'status' | 'check' | 'download' | 'cancel' | 'install' }
   | { type: 'command'; command: 'open' }
   | { type: 'command'; command: 'openPath'; path: string; startPositionRatio?: number }
   | { type: 'command'; command: 'pickLocalFolder' }

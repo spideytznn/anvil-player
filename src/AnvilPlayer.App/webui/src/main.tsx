@@ -4,6 +4,7 @@ import { LazyMotion, MotionConfig, domMax } from 'motion/react'
 import { fluid } from './motion'
 import App from './App'
 import LibraryApp from './LibraryApp'
+import { UpdateProvider } from './library/AppUpdates'
 import { postNativeCommand } from './nativeBridge'
 import { installAutoHidingScrollbars } from './scrollbars'
 import './styles.css'
@@ -32,7 +33,7 @@ function Root(): JSX.Element {
     return <App />
   }
 
-  return <LibraryApp />
+  return <UpdateProvider><LibraryApp /></UpdateProvider>
 }
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(

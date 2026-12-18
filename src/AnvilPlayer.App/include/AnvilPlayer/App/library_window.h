@@ -1,6 +1,7 @@
 #pragma once
 
 #include "AnvilPlayer/App/web_ui_host.h"
+#include "AnvilPlayer/App/app_update.h"
 
 #include <shellapi.h>
 #include <windows.h>
@@ -110,6 +111,7 @@ private:
     HINSTANCE instance_ = nullptr;
     UINT dpi_ = 96;
     std::unique_ptr<WebUiHost> webUiHost_;
+    AppUpdater updater_;
     std::shared_ptr<LibraryWindowAsyncState> asyncIoState_;
     bool webUiActive_ = false;
     PlaybackRequest playbackRequest_;

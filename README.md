@@ -10,6 +10,14 @@ The repository contains three projects.
 
 The native player uses FFmpeg 9.1, D3D12VA and D3D12 composition with WASAPI audio. See [HDR and Dolby Vision validation](docs/hdr-playback-validation.md) for Profile 5/7/8, FEL, HDR10+ and the limits of display mapping. The legacy `ffplay` and raw-frame paths remain available for diagnostics.
 
+## Updates
+
+Install the [latest Windows x64 release](https://github.com/spideytznn/anvil-player/releases/latest) manually once if you have a build older than 1.2.0. The library checks GitHub for stable releases shortly after startup and daily while running. Library settings let you disable these checks, check manually, or opt in to background downloads. Installation requires confirmation and Windows elevation. It stops playback and launches the updated player.
+
+The updater checks the repository, version, installer name, size and GitHub asset SHA-256 over HTTPS. The digest checks integrity against GitHub's metadata. The installer is currently unsigned.
+
+To publish a stable build, set `kAppVersion` in `src/AnvilPlayer.App/include/AnvilPlayer/App/app_update.h` to `MAJOR.MINOR.PATCH`. Run `.\scripts\build-installer.ps1` with Inno Setup 6 installed. Attach the resulting `AnvilPlayer-MAJOR.MINOR.PATCH-x64-Setup.exe` to a GitHub release tagged `vMAJOR.MINOR.PATCH`. Verify its SHA-256 before marking the release latest.
+
 ## Build
 
 Requirements:

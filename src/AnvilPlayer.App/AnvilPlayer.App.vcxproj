@@ -62,6 +62,7 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="src\assrt_subtitle_service.cpp" />
+    <ClCompile Include="src\app_update.cpp" />
     <ClCompile Include="src\app_arguments.cpp" />
     <ClCompile Include="src\application.cpp" />
     <ClCompile Include="src\d3d12_video_renderer.cpp" />
@@ -107,6 +108,7 @@ if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVer
     <ClInclude Include="include\AnvilPlayer\App\assrt_subtitle_service.h" />
     <ClInclude Include="include\AnvilPlayer\App\app_arguments.h" />
     <ClInclude Include="include\AnvilPlayer\App\app_messages.h" />
+    <ClInclude Include="include\AnvilPlayer\App\app_update.h" />
     <ClInclude Include="include\AnvilPlayer\App\application.h" />
     <ClInclude Include="include\AnvilPlayer\App\emby_report_relay.h" />
     <ClInclude Include="include\AnvilPlayer\App\color_math.h" />

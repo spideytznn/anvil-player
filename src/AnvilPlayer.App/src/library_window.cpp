@@ -261,6 +261,7 @@ constexpr wchar_t kWebUiLibraryUrl[] = L"http://appassets.anvilplayer.local/inde
 // Timer id reused by Application for the Emby report relay retry.
 constexpr UINT_PTR kApplicationTimer = 9001;
 constexpr UINT_PTR kSmbConnectionFallbackTimer = 9002;
+constexpr UINT_PTR kUpdateInstallerTimer = 9003;
 constexpr UINT kSmbConnectionFallbackMs = 5000;
 constexpr std::size_t kLibraryWorkerCount = 4;
 constexpr wchar_t kLibraryQueueBusy[] = L"Library background queue is busy; please retry.";
@@ -1674,7 +1675,18 @@ void LibraryWindow::HandleWebUiMessage(const std::wstring_view message) {
         return;
     }
 
-    if (MessageContains(message, L"\"command\":\"setAllowInsecureCertificates\"")) {
+    if (MessageContains(message, L"\"command\":\"appUpdate\"")) {
+        const auto action = ReadJsonString(message, L"action").value_or(L"");
+        if (action == L"check" || action == L"download") {
+            updater_.Start(hwnd_, action == L"download");
+        } else if (action == L"cancel") {
+            updater_.Cancel();
+        } else if (action == L"install") {
+            // Leave the WebView callback before showing any modal UI.
+            PostMessageW(hwnd_, kLaunchUpdateMessage, 0, 0);
+        }
+        PostScanResult(updater_.Snapshot());
+    } else if (MessageContains(message, L"\"command\":\"setAllowInsecureCertificates\"")) {
         const bool enabled = MessageContains(message, L"\"enabled\":true");
         if (webUiHost_) {
             webUiHost_->SetAllowInsecureCertificates(enabled);
@@ -1983,6 +1995,15 @@ LRESULT LibraryWindow::HandleMessage(const UINT message, const WPARAM wParam, co
             webUiHost_->Resize(client);
         }
         return 0;
+    case kAppUpdateMessage:
+        PostScanResult(updater_.Snapshot());
+        return 0;
+    case kLaunchUpdateMessage:
+        if (updater_.Launch(hwnd_, DisplayRefreshRateController::LoadUiLanguage() != L"en")) {
+            SetTimer(hwnd_, kUpdateInstallerTimer, 200, nullptr);
+        }
+        PostScanResult(updater_.Snapshot());
+        return 0;
     case kLocalFolderScanResultMessage: {
         if (wParam != 0) {
             // A stale message can target a recycled HWND. Only the cookie for
@@ -2010,12 +2031,18 @@ LRESULT LibraryWindow::HandleMessage(const UINT message, const WPARAM wParam, co
             if (timerHandler_) {
                 timerHandler_();
             }
+        } else if (wParam == kUpdateInstallerTimer) {
+            if (!updater_.PollInstaller(hwnd_)) {
+                KillTimer(hwnd_, kUpdateInstallerTimer);
+                PostScanResult(updater_.Snapshot());
+            }
         } else if (wParam == kSmbConnectionFallbackTimer) {
             KillTimer(hwnd_, kSmbConnectionFallbackTimer);
             CompleteDeferredSmbPlayback();
         }
         return 0;
     case WM_DESTROY:
+        updater_.Cancel();
         CancelAsyncIo();
         if (webUiHost_) {
             webUiHost_->Shutdown();
