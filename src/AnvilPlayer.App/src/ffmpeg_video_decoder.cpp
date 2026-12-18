@@ -2477,10 +2477,24 @@ void FfmpegVideoDecoder::DecodeLoop() {
             return true;
         };
 
+        bool enhancementDrained = false;
+        auto drainEnhancement = [&]() {
+            if (!enhancementOverlayReadAheadActive() || enhancementDrained || HasPendingSeek()) return;
+            enhancementDrained = true;
+            avcodec_send_packet(enhancementCodecCtx, nullptr);
+            ReceiveDolbyVisionEnhancementFrames(enhancementCodecCtx, enhancementFrame, enhancementTimeBase);
+        };
+
         auto decodeNextCachedPacket = [&]() {
             if (packetQueue.empty()) {
                 return true;
             }
+
+            // EL packets go directly to the decoder at demux time. After
+            // demux EOF, release its reordered tail before consuming more
+            // cached BL packets, even if the EL track ended early. Wait for
+            // space so draining cannot evict the oldest unpaired surface.
+            if (inputEof && dolbyVisionEnhancementFrames_.empty()) drainEnhancement();
 
             CachedVideoPacket cached = std::move(packetQueue.front());
             if (packetQueueBytes >= cached.bytes) {
@@ -2572,6 +2586,7 @@ void FfmpegVideoDecoder::DecodeLoop() {
             if (HasPendingSeek()) {
                 clearPacketQueue();
                 inputEof = false;
+                enhancementDrained = false;
                 networkInputEnded_.store(false);
                 packetBudgetExceeded = false;
                 splitter.Flush();
@@ -2693,10 +2708,7 @@ void FfmpegVideoDecoder::DecodeLoop() {
                 if (audioPacketSinkActive && audioPacketSink_.endOfStream) {
                     audioPacketSink_.endOfStream();
                 }
-                if (enhancementCodecCtx && enhancementFrame && dolbyVisionEnhancementActive_) {
-                    avcodec_send_packet(enhancementCodecCtx, nullptr);
-                    ReceiveDolbyVisionEnhancementFrames(enhancementCodecCtx, enhancementFrame, enhancementTimeBase);
-                }
+                drainEnhancement();
                 avcodec_send_packet(codecCtx, nullptr);
                 DrainDecoder(codecCtx, swsCtx, frame, softwareFrame, streamTimeBase, serial);
                 TryPublishPendingDolbyVisionBaseFrame(true);
