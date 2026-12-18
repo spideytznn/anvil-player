@@ -3652,11 +3652,7 @@ bool FfmpegVideoDecoder::ShouldUsePrimaryDoviLibplacebo() const {
         return false;
     }
 
-    // Profiles 5 and 8 are the practical single-layer fallback targets:
-    // libplacebo can consume the per-frame RPU and output display-ready SDR or
-    // HDR10/PQ. Keep this proven decoder-side path on D3D12 as well: the
-    // renderer uploads its already processed RGB output instead of attempting
-    // a second, subtly different RPU color implementation.
+    // Both the resident GPU route and the CPU reference filter consume RPU.
     const bool singleLayer = dolbyVisionBlPresent_ && !dolbyVisionElPresent_;
     return singleLayer && (dolbyVisionProfile_ == 5 || dolbyVisionProfile_ == 8);
 }
@@ -4182,12 +4178,12 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
 
     AVFrame* conversionFrame = frame;
     if (frame && frame->format == hardwarePixelFormat_ && hardwarePixelFormat_ != AV_PIX_FMT_NONE) {
-        // This is the color-authoritative path used by the pre-D3D12 renderer.
-        // It deliberately transfers P5/P8 to a normal AVFrame before invoking
-        // FFmpeg's libplacebo filter. Passing the decoder's padded P010 surface
-        // through a new D3D11On12 wrapper changed plane semantics and produced
-        // the severe tint reported after migration.
-        if (ShouldUsePrimaryDoviLibplacebo()) {
+        // Only offer P010 + parsed RPU to the GPU bridge. Preserve the
+        // decoder-side reference for incompatible devices and diagnostics.
+        const bool residentDovi = dolbyVisionBridgeReady_.load() &&
+            frame->format == AV_PIX_FMT_D3D12 && HardwareFrameSoftwareFormat(frame) == AV_PIX_FMT_P010LE &&
+            av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
+        if (ShouldUsePrimaryDoviLibplacebo() && !residentDovi) {
             if (!softwareFrame) {
                 LogThread(LogLevel::Error,
                           L"decoder",

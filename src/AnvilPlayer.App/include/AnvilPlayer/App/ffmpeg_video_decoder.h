@@ -282,6 +282,7 @@ public:
     void SetPaused(bool paused, std::chrono::milliseconds position);
     void SetFrameGraphInputCallback(FrameGraphInputCallback callback);
     void SetInterpolationRequested(bool enabled) { interpolationRequested_.store(enabled); }
+    void SetDolbyVisionBridgeReady(bool ready) { dolbyVisionBridgeReady_.store(ready); }
 
     bool IsRunning() const {
         return running_.load();
@@ -595,6 +596,7 @@ private:
     bool firstDecodedFrameLogged_ = false;
     bool softwareYuvLogged_ = false;
     std::atomic<bool> interpolationRequested_{false};
+    std::atomic<bool> dolbyVisionBridgeReady_{false};
     AVChromaLocation streamChromaLocation_ = AVCHROMA_LOC_UNSPECIFIED;
     bool firstHardwareFrameLogged_ = false;
     bool firstCpuTransferFrameLogged_ = false;

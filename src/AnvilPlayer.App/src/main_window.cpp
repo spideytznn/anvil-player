@@ -5240,6 +5240,7 @@ bool MainWindow::StartNativeRuntime(const PlaybackSessionSnapshot& snapshot,
             settings.video.dolbyVision != anvil::playback::DolbyVisionMode::Off;
         if (nativeVideoDecoder_) {
             nativeVideoDecoder_->SetInterpolationRequested(settings.video.frameInterpolationEnabled);
+            nativeVideoDecoder_->SetDolbyVisionBridgeReady(d3dRenderer_ && d3dRenderer_->DolbyVisionBridgeReady());
             nativeVideoDecoder_->SetFrameGraphInputCallback(
                 d3dRenderer_
                     ? FfmpegVideoDecoder::FrameGraphInputCallback{
@@ -5552,6 +5553,7 @@ void MainWindow::RefreshPausedNativeFrame(const PlaybackSessionSnapshot& snapsho
     if (videoHostReady_ && d3dRenderer_) {
         runtimeCleanupPending_.store(true, std::memory_order_release);
     }
+    nativeVideoDecoder_->SetDolbyVisionBridgeReady(d3dRenderer_ && d3dRenderer_->DolbyVisionBridgeReady());
     const bool started = videoHostReady_ &&
                          d3dRenderer_ &&
                          nativeVideoDecoder_->Start(snapshot.media->path,

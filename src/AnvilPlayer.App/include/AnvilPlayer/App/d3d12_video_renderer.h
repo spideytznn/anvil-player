@@ -80,6 +80,7 @@ public:
     bool RetireFrame(NativeVideoFrame&& frame) noexcept;
     void Clear();
     ID3D12Device* Device() const noexcept { return publishedDevice_.load(); }
+    bool DolbyVisionBridgeReady() const noexcept { return bridgeReady_.load(); }
 
 private:
     struct OverlaySlot {
@@ -221,6 +222,7 @@ private:
     std::atomic_bool stopped_{true};
     std::atomic_bool deviceLossReported_{false};
     std::atomic<ID3D12Device*> publishedDevice_{nullptr};
+    std::atomic_bool bridgeReady_{false};
     std::thread renderThread_;
     mutable std::mutex commandMutex_;
     std::condition_variable commandCv_;

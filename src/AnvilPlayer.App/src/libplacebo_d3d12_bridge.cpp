@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cwctype>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <string_view>
 #include <utility>
@@ -177,6 +178,12 @@ struct LibplaceboD3D12Bridge::Impl {
         decltype(&pl_render_image) renderImage = nullptr;
         decltype(&pl_tex_destroy) texDestroy = nullptr;
         decltype(&pl_gpu_flush) gpuFlush = nullptr;
+        decltype(&pl_gpu_set_cache) setCache = nullptr;
+        decltype(&pl_cache_create) cacheCreate = nullptr;
+        decltype(&pl_cache_destroy) cacheDestroy = nullptr;
+        decltype(&pl_cache_load) cacheLoad = nullptr;
+        decltype(&pl_cache_save) cacheSave = nullptr;
+        decltype(&pl_cache_signature) cacheSignature = nullptr;
         const pl_render_params* defaultRenderParams = nullptr;
 
         template <typename T>
@@ -203,6 +210,12 @@ struct LibplaceboD3D12Bridge::Impl {
                 Load(renderImage, "pl_render_image") &&
                 Load(texDestroy, "pl_tex_destroy") &&
                 Load(gpuFlush, "pl_gpu_flush") &&
+                Load(setCache, "pl_gpu_set_cache") &&
+                Load(cacheCreate, "pl_cache_create") &&
+                Load(cacheDestroy, "pl_cache_destroy") &&
+                Load(cacheLoad, "pl_cache_load") &&
+                Load(cacheSave, "pl_cache_save") &&
+                Load(cacheSignature, "pl_cache_signature") &&
                 Load(defaultRenderParams, "pl_render_default_params");
         }
 
@@ -210,6 +223,64 @@ struct LibplaceboD3D12Bridge::Impl {
             *this = {};
         }
     } api;
+
+    static constexpr std::size_t kCacheLimit = 16u << 20;
+    pl_cache cache = nullptr;
+    std::filesystem::path cachePath;
+    uint64_t initialSignature = 0;
+
+    void LoadCache() noexcept {
+        pl_cache_params params{};
+        params.max_object_size = 4u << 20;
+        params.max_total_size = kCacheLimit;
+        cache = api.cacheCreate(&params);
+        if (!cache) return;
+        api.setCache(d3d11->gpu, cache);
+        try {
+            const auto root = EnvironmentValue(L"LOCALAPPDATA");
+            if (root.empty()) return;
+            cachePath = std::filesystem::path(root) / L"AnvilPlayer" / L"ShaderCache" / L"pl387-d3d11.bin";
+            std::ifstream file(cachePath, std::ios::binary | std::ios::ate);
+            const std::streamoff length = file.tellg();
+            if (length > 0 && length <= static_cast<std::streamoff>(kCacheLimit)) {
+                std::vector<uint8_t> data(static_cast<std::size_t>(length));
+                if (file.seekg(0).read(reinterpret_cast<char*>(data.data()), length)) {
+                    api.cacheLoad(cache, data.data(), data.size());
+                }
+            }
+            initialSignature = api.cacheSignature(cache);
+        } catch (...) {
+            cachePath.clear();
+        }
+    }
+
+    void SaveCache() noexcept {
+        if (!cache) return;
+        api.setCache(d3d11->gpu, nullptr);
+        try {
+            if (!cachePath.empty() && api.cacheSignature(cache) != initialSignature) {
+                const auto length = api.cacheSave(cache, nullptr, 0);
+                if (length && length <= kCacheLimit) {
+                    std::vector<uint8_t> data(length);
+                    if (api.cacheSave(cache, data.data(), length) == length) {
+                        std::filesystem::create_directories(cachePath.parent_path());
+                        auto temp = cachePath;
+                        temp += L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+                        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+                        file.write(reinterpret_cast<const char*>(data.data()), length);
+                        file.close();
+                        if (!file || !MoveFileExW(temp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                            std::filesystem::remove(temp);
+                        }
+                    }
+                }
+            }
+        } catch (...) {
+            // Cache persistence must never prevent renderer shutdown.
+        }
+        api.cacheDestroy(&cache);
+        cachePath.clear();
+    }
 
     struct WrappedFrame {
         ComPtr<ID3D11Resource> resource;
@@ -297,7 +368,16 @@ struct LibplaceboD3D12Bridge::Impl {
         SetPlaneComponents(output.description.planes[0], {PL_CHANNEL_Y});
         output.description.planes[1].texture = output.textures[1];
         SetPlaneComponents(output.description.planes[1], {PL_CHANNEL_CB, PL_CHANNEL_CR});
-        output.description.planes[1].shift_x = -0.5f;
+        // Shifts are in luma pixel units. Unspecified HEVC defaults to left.
+        const auto location = input.chromaLocation;
+        const bool centered = location == AVCHROMA_LOC_CENTER || location == AVCHROMA_LOC_TOP ||
+                              location == AVCHROMA_LOC_BOTTOM;
+        output.description.planes[1].shift_x = centered ? 0.0f : -0.5f;
+        if (location == AVCHROMA_LOC_TOPLEFT || location == AVCHROMA_LOC_TOP) {
+            output.description.planes[1].shift_y = -0.5f;
+        } else if (location == AVCHROMA_LOC_BOTTOMLEFT || location == AVCHROMA_LOC_BOTTOM) {
+            output.description.planes[1].shift_y = 0.5f;
+        }
         output.description.repr.levels = PL_COLOR_LEVELS_LIMITED;
         output.description.repr.alpha = PL_ALPHA_NONE;
         output.description.repr.bits.sample_depth = highBitDepth ? 16 : 8;
@@ -419,6 +499,7 @@ bool LibplaceboD3D12Bridge::Initialize(ID3D12Device* device,
         Reset();
         return false;
     }
+    impl_->LoadCache();
     impl_->renderer = impl_->api.rendererCreate(impl_->log, impl_->d3d11->gpu);
     if (!impl_->renderer) {
         impl_->Log(LogLevel::Warning, L"libplacebo renderer creation failed");
@@ -441,6 +522,7 @@ void LibplaceboD3D12Bridge::Reset() noexcept {
     if (impl_->renderer && impl_->api.rendererDestroy) {
         impl_->api.rendererDestroy(&impl_->renderer);
     }
+    impl_->SaveCache();
     if (impl_->d3d11 && impl_->api.d3d11Destroy) {
         impl_->api.d3d11Destroy(&impl_->d3d11);
     }

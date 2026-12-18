@@ -749,6 +749,7 @@ void D3D12VideoRenderer::RenderThreadMain() {
         ApplyPendingColorLocked();
     }
     const bool initialized = InitializeGpu();
+    bridgeReady_.store(initialized && libplaceboBridge_ && libplaceboBridge_->IsReady());
     if (initialized) publishedDevice_.store(device_.Get());
     state_.store(initialized ? VideoRendererState::Ready : VideoRendererState::Failed);
     NotifyInitialization(state_.load());
@@ -2929,6 +2930,7 @@ bool D3D12VideoRenderer::CreateLibplaceboTargets(const UINT width, const UINT he
             for (auto& created : libplaceboTargets_) created.Reset();
             libplaceboBridge_->Reset();
             libplaceboBridge_.reset();
+            bridgeReady_.store(false);
             Log(LogLevel::Warning,
                 L"libplacebo composition targets unavailable; using native D3D12 Dolby Vision path");
             return true;
@@ -5610,6 +5612,7 @@ void D3D12VideoRenderer::ReleaseGpu() {
     frameGraph_.WaitForIdle(2000);
     ReleaseHlgPresentationResources();
     if (libplaceboBridge_) {
+        bridgeReady_.store(false);
         libplaceboBridge_->Reset();
         libplaceboBridge_.reset();
     }
