@@ -1,6 +1,8 @@
 # Anvil Player 高规格片源播放评估
 
-2026-12-18 · Windows x64 · 当前工作区与本地 Release 产物
+2026-12-18 · Windows x64 · v1.1.0 升级前评估
+
+后续实现、回归测试和限制见[高规格片源验证记录](hdr-playback-validation.md)。下文保留升级前的测试结果。
 
 ## 结论
 

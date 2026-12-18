@@ -758,7 +758,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         return false;
     }
 
-    const std::string scRgbShader = std::string(R"(
+    const std::string scRgbShader = std::string(D3D12DolbyVisionHlsl()) + R"(
 Texture2D<float4> firstRgb : register(t0);
 Texture2D<float4> secondRgb : register(t2);
 RWByteAddressBuffer outputTensor : register(u0);
@@ -800,12 +800,14 @@ float3 pq_to_nits(float3 v) {
     float3 p=pow(saturate(v),1.0/m2);
     return 10000.0*pow(max(p-c1,0.0)/max(c2-c3*p,0.000001),1.0/m1);
 }
-float3 canonical(float3 sampledRgb,uint mode) {
-    if(mode==1||mode==2) return saturate(sampledRgb);
-    float3 scRgb=max(sampledRgb,0.0);
-    return nits_to_pq(max(rec709_to_rec2020(scRgb*80.0),0.0));
+float3 canonical(float3 sampledRgb,uint mode,uint endpoint) {
+    if(mode==1 || (mode==2 && doviTrimA[endpoint].x<0.5)) return saturate(sampledRgb);
+    // scRGB may have negative channels for colors outside Rec.709.
+    float3 nits=mode==2 ? pq_to_nits(sampledRgb) : rec709_to_rec2020(sampledRgb*80.0);
+    nits=dovi_apply_display_trim(endpoint,nits,displayTone[endpoint].z);
+    return nits_to_pq(max(nits,0.0));
 }
-)") + displayMappingHlsl + R"(
+)" + displayMappingHlsl + R"(
 uint pack_half2(float first,float second) {
     return f32tof16(first)|(f32tof16(second)<<16);
 }
@@ -832,13 +834,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 p0=(float2(x,id.y)+0.5)/float2(outputSize);
     float2 p1=(float2(x1,id.y)+0.5)/float2(outputSize);
     float3 a0 = display_map_encoded(0,p0,
-        canonical(firstRgb.SampleLevel(linearClamp,p0,0).rgb,firstModes.z));
+        canonical(firstRgb.SampleLevel(linearClamp,p0,0).rgb,firstModes.z,0));
     float3 a1 = display_map_encoded(0,p1,
-        canonical(firstRgb.SampleLevel(linearClamp,p1,0).rgb,firstModes.z));
+        canonical(firstRgb.SampleLevel(linearClamp,p1,0).rgb,firstModes.z,0));
     float3 b0 = display_map_encoded(1,p0,
-        canonical(secondRgb.SampleLevel(linearClamp,p0,0).rgb,secondModes.z));
+        canonical(secondRgb.SampleLevel(linearClamp,p0,0).rgb,secondModes.z,1));
     float3 b1 = display_map_encoded(1,p1,
-        canonical(secondRgb.SampleLevel(linearClamp,p1,0).rgb,secondModes.z));
+        canonical(secondRgb.SampleLevel(linearClamp,p1,0).rgb,secondModes.z,1));
     accumulate_scene_metrics(x,id.y,a0,b0);
     [unroll] for(uint channel=0;channel<3;++channel) {
         store_pair(channel,id.y,x,a0[channel],a1[channel]);
@@ -1152,9 +1154,9 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPair(
     if (requiresDolbyVisionPipeline) {
         DoviShaderConstantsPair doviConstants{};
         FillDoviShaderConstants(
-            doviConstants, 0, first, std::max(displayMapping.tone[0][2], 100.0f));
+            doviConstants, 0, first, displayMapping.tone[0][0] > 0.5f ? displayMapping.tone[0][2] : 100.0f);
         FillDoviShaderConstants(
-            doviConstants, 1, second, std::max(displayMapping.tone[1][2], 100.0f));
+            doviConstants, 1, second, displayMapping.tone[1][0] > 0.5f ? displayMapping.tone[1][2] : 100.0f);
         std::memcpy(slot->doviConstantsMapping, &doviConstants, sizeof(doviConstants));
     }
     slot->commandList->SetComputeRootConstantBufferView(
@@ -1251,6 +1253,7 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPair(
 TensorPreprocessResult D3D12TensorPreprocessor::SubmitScRgbPair(
     ID3D12Resource* first,
     ID3D12Resource* second,
+    const DoviShaderConstantsPair& trims,
     const TensorShape outputShape,
     const float interpolationT,
     const uint64_t epoch,
@@ -1348,6 +1351,7 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitScRgbPair(
     slot->commandList->SetComputeRoot32BitConstants(1, 30, &constants, 0);
     slot->commandList->SetComputeRootConstantBufferView(
         2, slot->doviConstants->GetGPUVirtualAddress());
+    std::memcpy(slot->doviConstantsMapping, &trims, sizeof(trims));
     const InterpolationDisplayMappingPair displayMapping{};
     std::memcpy(slot->displayConstantsMapping, &displayMapping,
                 sizeof(displayMapping));
@@ -1624,6 +1628,14 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPixelPair(
     slot->commandList->SetComputeRoot32BitConstants(1, 30, &constants, 0);
     slot->commandList->SetComputeRootConstantBufferView(
         2, slot->doviConstants->GetGPUVirtualAddress());
+    DoviShaderConstantsPair trims{};
+    for (int i = 0; i < 2; ++i) {
+        if (displayMapping.options[i][2] > 0.5f) {
+            const float peak = displayMapping.tone[i][0] > 0.5f ? displayMapping.tone[i][2] : 100.0f;
+            FillDoviTrimConstants(trims, i, i == 0 ? first : second, peak);
+        }
+    }
+    std::memcpy(slot->doviConstantsMapping, &trims, sizeof(trims));
     std::memcpy(slot->displayConstantsMapping, &displayMapping,
                 sizeof(displayMapping));
     slot->commandList->SetComputeRootConstantBufferView(

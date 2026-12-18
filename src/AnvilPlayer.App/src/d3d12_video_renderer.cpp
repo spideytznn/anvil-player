@@ -211,7 +211,7 @@ bool FrameCarriesHdr(const NativeVideoFrame& frame) noexcept {
 }
 
 void RecordPresentedSignal(PresentedSignal& signal, const NativeVideoFrame& frame,
-                           const CompositionConstants& output, bool bridge) {
+                           const CompositionConstants& output, bool bridge, bool trims) {
     if (signal.timeline != frame.timelineSerial) signal = {};
     const bool original = !signal.originals || signal.serial != frame.serial;
     const auto* dovi = FrameDolbyVisionMetadata(frame);
@@ -233,6 +233,8 @@ void RecordPresentedSignal(PresentedSignal& signal, const NativeVideoFrame& fram
     signal.hdr = output.hdrOutput > 0.5f;
     signal.hlg = output.hdrOutput > 1.5f;
     signal.peak = signal.hdr ? static_cast<int>(std::lround(output.targetPeakNits)) : 100;
+    signal.trimTarget = trims && dovi
+        ? SelectDoviDisplayTrim(dovi, signal.hdr ? output.targetPeakNits : 100.0f).targetIndex : -1;
     if (original) {
         ++signal.originals;
         signal.matched += signal.paired;
@@ -2047,6 +2049,8 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
         return float4(nits_to_pq(max(linearNits,0.0)),1.0);
     }
     if (canonical2020) linearNits=rec2020_to_scrgb(linearNits);
+    if (doviSignalMeta[0].x>0.5)
+        linearNits=dovi_gamut(linearNits,float3(0.2126,0.7152,0.0722),100.0);
     return float4(linear_to_srgb(max(linearNits,0.0)/100.0),1.0);
 })";
     doviPixelShaderSource_ = pixelShader;
@@ -2312,12 +2316,19 @@ float4 main(float4 position : SV_POSITION,float2 uv : TEXCOORD0) : SV_Target {
         if(tone.x>=0.5)
             return float4(nits_to_pq(max(nits,0.0)),1.0);
         nits=rec2020_to_rec709(hdr10PlusA.x>0.5?nits:sdr_tone_map_nits(nits,tone.y));
+        if(doviSignalMeta[0].x>0.5)
+            nits=dovi_gamut(nits,float3(0.2126,0.7152,0.0722),100.0);
         return float4(linear_to_srgb(max(nits,0.0)/100.0),1.0);
     }
     if(modes.z==4) {
         float3 nits709=encoded*80.0;
-        if(tone.x>=0.5)
-            return float4(nits_to_pq(rec709_to_rec2020(nits709)),1.0);
+        if(tone.x>=0.5 || doviTrimA[0].x>0.5) {
+            float3 nits=dovi_apply_display_trim(0,rec709_to_rec2020(nits709),tone.z);
+            if(tone.x>=0.5)
+                return float4(nits_to_pq(dovi_gamut(nits,float3(0.2627,0.6780,0.0593),tone.z)),1.0);
+            nits709=rec2020_to_rec709(nits);
+        }
+        nits709=dovi_gamut(nits709,float3(0.2126,0.7152,0.0722),100.0);
         return float4(linear_to_srgb(max(nits709,0.0)/100.0),1.0);
     }
     if(tone.x>=0.5) {
@@ -2406,7 +2417,7 @@ float4 main(float4 position : SV_POSITION,float2 uv : TEXCOORD0) : SV_Target {
                                             IID_PPV_ARGS(&tensorRootSignature_)))) {
         return false;
     }
-    constexpr char tensorPixelShader[] = R"(
+    const std::string tensorPixelShader = std::string(D3D12DolbyVisionHlsl()) + R"(
 ByteAddressBuffer generated : register(t0);
 ByteAddressBuffer endpoints : register(t1);
 Texture2D<float4> leftEndpointReference : register(t2);
@@ -2518,9 +2529,9 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
             // them here prevents a 4K original from alternating with a
             // low-resolution tensor-derived luminance field in fullscreen.
             leftNits=rec709_to_rec2020(
-                max(leftEndpointReference.SampleLevel(endpointLinearClamp,saturate(uv),0).rgb,0.0)*80.0);
+                leftEndpointReference.SampleLevel(endpointLinearClamp,saturate(uv),0).rgb*80.0);
             rightNits=rec709_to_rec2020(
-                max(rightEndpointReference.SampleLevel(endpointLinearClamp,saturate(uv),0).rgb,0.0)*80.0);
+                rightEndpointReference.SampleLevel(endpointLinearClamp,saturate(uv),0).rgb*80.0);
         } else {
             leftNits=pq_to_nits(sample_endpoint_rgb(uv,0));
             rightNits=pq_to_nits(sample_endpoint_rgb(uv,3));
@@ -2536,8 +2547,14 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
                 -0.35,0.35);
             mappedNits*=exp2(logExposureDelta*0.25);
         }
-        if (hdrOutput >= 0.5) return float4(nits_to_pq(max(mappedNits,0.0)),1.0);
+        if (hdrOutput >= 0.5) {
+            if(endpointReference.y>=0.5)
+                mappedNits=dovi_gamut(mappedNits,float3(0.2627,0.6780,0.0593),endpointReference.z);
+            return float4(nits_to_pq(max(mappedNits,0.0)),1.0);
+        }
         mappedNits=rec2020_to_rec709(mappedNits);
+        if(endpointReference.y>=0.5)
+            mappedNits=dovi_gamut(mappedNits,float3(0.2126,0.7152,0.0722),100.0);
         return float4(linear_to_srgb(max(mappedNits,0.0)/100.0),1.0);
     }
     // No source-domain HDR input is legal here. All HDR/DV transforms belong
@@ -2547,7 +2564,7 @@ float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
 })";
     Microsoft::WRL::ComPtr<ID3DBlob> tensorPs;
     errors.Reset();
-    if (FAILED(D3DCompile(tensorPixelShader, std::strlen(tensorPixelShader), nullptr,
+    if (FAILED(D3DCompile(tensorPixelShader.data(), tensorPixelShader.size(), nullptr,
                           nullptr, nullptr, "main", "ps_5_0",
                           D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &tensorPs, &errors))) {
         if (errors && errors->GetBufferPointer()) {
@@ -3093,6 +3110,8 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
     // second post-reshape mask. Decoder-side P5/P8 RGB10 frames take the
     // separate RenderPixelFrame path, where synthetic L5 masks are handled.
     DoviShaderConstantsPair doviConstants{};
+    if (videoSettings_.dolbyVisionCmv4Approx)
+        FillDoviTrimConstants(doviConstants, 0, frame, hdrOutput ? targetPeakNits : 100.0f);
     std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants,
                 sizeof(doviConstants));
     commandList_->SetGraphicsRootConstantBufferView(3,
@@ -3141,7 +3160,7 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
         std::scoped_lock lock(statsMutex_);
         ++renderStats_.frames;
         ++renderStats_.hardwareFrames;
-        RecordPresentedSignal(renderStats_.signal, frame, constants, true);
+        RecordPresentedSignal(renderStats_.signal, frame, constants, true, videoSettings_.dolbyVisionCmv4Approx);
         renderStats_.totalRenderUs += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
         renderStats_.maxRenderUs = std::max(
             renderStats_.maxRenderUs,
@@ -3328,7 +3347,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
         videoSettings_.dolbyVisionCmv4Approx;
     if (hasDoviCompositionMetadata) {
         FillDoviShaderConstants(doviConstants, 0, frame,
-                                constants.targetPeakNits);
+                                hdrOutput ? constants.targetPeakNits : 100.0f);
         if (!applyDoviDisplayTrim) {
             // L5 active-area masking is part of Dolby Vision composition, not
             // a CMv4 creative trim. Keep its bounds while disabling L2/L3/L8.
@@ -3347,7 +3366,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
     }
     if (applyDoviDisplayTrim) {
         const DoviDisplayTrim trim = SelectDoviDisplayTrim(
-            dovi, constants.targetPeakNits);
+            dovi, hdrOutput ? constants.targetPeakNits : 100.0f);
         if (trim.enabled &&
             (!dolbyVisionDynamicTrimLogged_ ||
              (dovi->sceneRefreshFlag != 0 &&
@@ -3365,7 +3384,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
                          : L"") +
                     L" target_peak_nits=" +
                     std::to_wstring(static_cast<int>(
-                        constants.targetPeakNits + 0.5f)));
+                        (hdrOutput ? constants.targetPeakNits : 100.0f) + 0.5f)));
             dolbyVisionDynamicTrimLogged_ = true;
         }
         loggedDoviTrimFingerprint_ = dovi->dynamicMetadataFingerprint;
@@ -3414,7 +3433,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
         std::scoped_lock lock(statsMutex_);
         ++renderStats_.frames;
         ++renderStats_.bgraFrames;
-        RecordPresentedSignal(renderStats_.signal, frame, constants, false);
+        RecordPresentedSignal(renderStats_.signal, frame, constants, false, applyDoviDisplayTrim);
         renderStats_.bgraUploadUs += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
         renderStats_.totalRenderUs += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
         renderStats_.maxRenderUs = std::max(
@@ -3819,7 +3838,8 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     float doviSignal = 0.0f;
     if (requiresDolbyVisionPipeline) {
         DoviShaderConstantsPair doviConstants{};
-        FillDoviShaderConstants(doviConstants, 0, renderFrame, constants.targetPeakNits);
+        FillDoviShaderConstants(doviConstants, 0, renderFrame, hdrOutput ? constants.targetPeakNits : 100.0f);
+        if (!videoSettings_.dolbyVisionCmv4Approx) doviConstants.trimA[0][0] = 0.0f;
         doviSignal = doviConstants.signalMeta[0][0];
         std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants, sizeof(doviConstants));
     }
@@ -3901,7 +3921,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     {
         std::scoped_lock lock(statsMutex_);
         ++renderStats_.frames;
-        RecordPresentedSignal(renderStats_.signal, frame, constants, false);
+        RecordPresentedSignal(renderStats_.signal, frame, constants, false, videoSettings_.dolbyVisionCmv4Approx);
         if (baseUpload || enhancementUpload) {
             ++renderStats_.softwareYuvFrames;
             renderStats_.yuvUploadUs += uploadUs;
@@ -4177,7 +4197,26 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
             L"frame interpolation skipped reason=no_tensor_shape_bucket");
         return;
     }
+    DoviShaderConstantsPair bridgeTrims{};
+    if (libplaceboDolbyVisionInput && videoSettings_.dolbyVisionCmv4Approx) {
+        const float peak = interpolationHdrOutput ? interpolationTargetPeakNits : 100.0f;
+        FillDoviTrimConstants(bridgeTrims, 0, first, peak);
+        FillDoviTrimConstants(bridgeTrims, 1, frame, peak);
+    }
+    // A pre-trim luminance reference would undo part of the creative trim.
+    // In that case use the already mapped tensor and skip the extra render.
+    const bool needLuminance = bridgeTrims.trimA[0][0] == 0 && bridgeTrims.trimA[1][0] == 0;
     if (libplaceboDolbyVisionInput) {
+        const uint64_t completed = fence_->GetCompletedValue();
+        PendingDoviRender* pending = nullptr;
+        for (auto& batch : pendingDoviRenders_) {
+            if (batch.ready && batch.ready <= completed) batch = {};
+            if (!batch.ready && !pending) pending = &batch;
+        }
+        if (!pending) {
+            tensorPreviousFrame_.reset();
+            return;
+        }
         const UINT endpointWidth = std::max<UINT>(1, width_);
         const UINT endpointHeight = std::max<UINT>(1, height_);
         const auto createTarget = [&](
@@ -4221,7 +4260,6 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
                 ? tensorPreviousDoviLuminanceTarget_->GetDesc()
                 : D3D12_RESOURCE_DESC{};
         const bool cachedFirstEndpoint = tensorPreviousDoviTarget_ &&
-            tensorPreviousDoviLuminanceTarget_ &&
             tensorPreviousDoviTargetTimeline_ == first.timelineSerial &&
             tensorPreviousDoviTargetFrameSerial_ == first.serial &&
             tensorPreviousDoviMetadataFingerprint_ == firstDoviFingerprint &&
@@ -4230,8 +4268,8 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
                      interpolationTargetPeakNits) <= 0.5f &&
             cachedTensorDesc.Width == interpolationShape.width &&
             cachedTensorDesc.Height == interpolationShape.height &&
-            cachedLuminanceDesc.Width == endpointWidth &&
-            cachedLuminanceDesc.Height == endpointHeight;
+            (!needLuminance || (cachedLuminanceDesc.Width == endpointWidth &&
+                                cachedLuminanceDesc.Height == endpointHeight));
         if (cachedFirstEndpoint && !dolbyVisionImmutableEndpointLogged_) {
             dolbyVisionImmutableEndpointLogged_ = true;
             Log(LogLevel::Info,
@@ -4246,24 +4284,21 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
             tensorPreviousDoviTargetFrameSerial_ = 0;
             tensorPreviousDoviMetadataFingerprint_ = 0;
         }
-        if ((!cachedFirstEndpoint &&
-            (!renderEndpoint(first, tensorPreviousDoviTarget_,
-                              interpolationShape.width,
-                              interpolationShape.height) ||
-              !renderEndpoint(first, tensorPreviousDoviLuminanceTarget_,
-                              endpointWidth, endpointHeight))) ||
-            !renderEndpoint(frame, currentDoviTarget,
-                            interpolationShape.width,
-                            interpolationShape.height) ||
-            !renderEndpoint(frame, currentDoviLuminanceTarget,
-                            endpointWidth, endpointHeight)) {
+        const bool rendered = (cachedFirstEndpoint ||
+            (renderEndpoint(first, tensorPreviousDoviTarget_, interpolationShape.width, interpolationShape.height) &&
+             (!needLuminance || renderEndpoint(first, tensorPreviousDoviLuminanceTarget_, endpointWidth, endpointHeight)))) &&
+            renderEndpoint(frame, currentDoviTarget, interpolationShape.width, interpolationShape.height) &&
+            (!needLuminance || renderEndpoint(frame, currentDoviLuminanceTarget, endpointWidth, endpointHeight));
+        const uint64_t doviReadyValue = nextFenceValue_++;
+        pending->ready = doviReadyValue;
+        pending->sources = {first.hardwareFrameRef, frame.hardwareFrameRef,
+            first.enhancementFrame ? first.enhancementFrame->hardwareFrameRef : nullptr,
+            frame.enhancementFrame ? frame.enhancementFrame->hardwareFrameRef : nullptr};
+        pending->targets = {tensorPreviousDoviTarget_, currentDoviTarget,
+                            tensorPreviousDoviLuminanceTarget_, currentDoviLuminanceTarget};
+        if (FAILED(queue_->Signal(fence_.Get(), doviReadyValue)) || !rendered) {
             Log(LogLevel::Warning,
                 L"Dolby Vision interpolation skipped reason=libplacebo_tensor_endpoint_failed");
-            ResetInterpolationState();
-            return;
-        }
-        const uint64_t doviReadyValue = nextFenceValue_++;
-        if (FAILED(queue_->Signal(fence_.Get(), doviReadyValue))) {
             ResetInterpolationState();
             return;
         }
@@ -4293,7 +4328,7 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         TensorPreprocessResult preprocess;
         if (libplaceboDolbyVisionInput) {
             preprocess = tensorPreprocessor_.SubmitScRgbPair(
-                tensorPreviousDoviTarget_.Get(), currentDoviTarget.Get(),
+                tensorPreviousDoviTarget_.Get(), currentDoviTarget.Get(), bridgeTrims,
                 interpolationShape, interpolationT, frameGraph_.CurrentEpoch(),
                 orderingDependency);
         } else if (pixelInterpolationInput) {
@@ -4343,7 +4378,8 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         output.shape = preprocess.shape;
         output.inputTensor = preprocess.tensor.resource;
         output.sceneChangeProbe = preprocess.sceneChange;
-        if (libplaceboDolbyVisionInput) {
+        output.dolbyVision = firstDovi != nullptr;
+        if (libplaceboDolbyVisionInput && needLuminance) {
             output.luminanceLeft = tensorPreviousDoviLuminanceTarget_;
             output.luminanceRight = currentDoviLuminanceTarget;
         } else {
@@ -4771,6 +4807,8 @@ bool D3D12VideoRenderer::RenderGeneratedFrame(const std::size_t slotIndex) {
     constants.hdrOutput = slot.hdrOutput ? 1.0f : 0.0f;
     constants.transfer = slot.inputTransfer;
     constants.endpointReference[0] = fullResolutionEndpointLuma ? 1.0f : 0.0f;
+    constants.endpointReference[1] = slot.dolbyVision ? 1.0f : 0.0f;
+    constants.endpointReference[2] = slot.targetPeakNits;
     const D3D12_RESOURCE_DESC referenceDesc = fullResolutionEndpointLuma
         ? slot.luminanceLeft->GetDesc() : D3D12_RESOURCE_DESC{};
     const bool luminanceReferenceChanged =
@@ -5575,6 +5613,7 @@ void D3D12VideoRenderer::ReleaseGpu() {
     windowsMlExecutor_.Reset();
     directMlExecutor_.Reset();
     frameGraph_.WaitForIdle(2000);
+    pendingDoviRenders_ = {};
     ReleaseHlgPresentationResources();
     if (libplaceboBridge_) {
         bridgeReady_.store(false);

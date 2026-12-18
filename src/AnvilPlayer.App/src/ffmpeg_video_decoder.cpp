@@ -214,12 +214,11 @@ std::wstring DoviDynamicLogSummary(const DolbyVisionFrameMetadata& metadata) {
                << L" top=" << metadata.dmLevel5TopOffset
                << L" bottom=" << metadata.dmLevel5BottomOffset << L")";
     }
-    if (metadata.dmLevel8Present) {
-        stream << L" L8(target=" << static_cast<int>(metadata.dmLevel8TargetDisplayIndex)
-               << L" slope=" << metadata.dmLevel8TrimSlope
-               << L" offset=" << metadata.dmLevel8TrimOffset
-               << L" power=" << metadata.dmLevel8TrimPower
-               << L" sat=" << metadata.dmLevel8TrimSaturationGain << L")";
+    for (int i = 0; i < metadata.dmLevel8Count; ++i) {
+        const auto& trim = metadata.level8[i];
+        stream << L" L8(target=" << static_cast<int>(trim.target)
+               << L" slope=" << trim.slope << L" offset=" << trim.offset
+               << L" power=" << trim.power << L" sat=" << trim.saturation << L")";
     }
     return stream.str();
 }
@@ -1045,8 +1044,6 @@ bool FfmpegVideoDecoder::Start(const std::filesystem::path& mediaPath,
     dolbyVisionCpuReferenceLogged_ = false;
     dolbyVisionMultiPartitionFallbackLogged_ = false;
     dolbyVisionEnhancementStartupFallbackLogged_ = false;
-    dolbyVisionEnhancementBaseOnlyDropLogged_ = false;
-    dolbyVisionEnhancementStartupMisses_ = 0;
     dolbyVisionEnhancementLastDynamicMetadataFingerprint_ = 0;
     dolbyVisionEnhancementFramesDecoded_ = 0;
     dolbyVisionEnhancementStreamIndex_ = -1;
@@ -4161,9 +4158,7 @@ void FfmpegVideoDecoder::TryPublishPendingDolbyVisionBaseFrame(const bool force)
 
     NativeVideoFrame ready = std::move(*pendingDolbyVisionBaseFrame_);
     pendingDolbyVisionBaseFrame_.reset();
-    dolbyVisionEnhancementStartupMisses_ = 0;
     dolbyVisionEnhancementStartupFallbackLogged_ = false;
-    dolbyVisionEnhancementBaseOnlyDropLogged_ = false;
     (void)PublishPreparedDolbyVisionFrame(std::move(ready));
 }
 
@@ -4209,6 +4204,17 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
     }
     const uint64_t frameTimelineSerial = CurrentTimelineSerial();
 
+    // P5 has no HDR10-compatible base. A raw IPT frame would flash green
+    // between valid frames. P7/P8 may still use their compatible base.
+    if (dolbyVisionStream_ && dolbyVisionProfile_ == 5 &&
+        !av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA)) {
+        if (!dolbyVisionDynamicMetadataLogged_) {
+            LogThread(LogLevel::Warning, L"decoder", L"dolby_vision_p5 skipped=missing_rpu");
+            dolbyVisionDynamicMetadataLogged_ = true;
+        }
+        return true;
+    }
+
     AVFrame* conversionFrame = frame;
     if (frame && frame->format == hardwarePixelFormat_ && hardwarePixelFormat_ != AV_PIX_FMT_NONE) {
         // Only offer P010 + parsed RPU to the GPU bridge. Preserve the
@@ -4216,7 +4222,9 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
         const bool residentDovi = dolbyVisionBridgeReady_.load() &&
             frame->format == AV_PIX_FMT_D3D12 && HardwareFrameSoftwareFormat(frame) == AV_PIX_FMT_P010LE &&
             av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA);
-        if (ShouldUsePrimaryDoviLibplacebo() && !residentDovi) {
+        if (ShouldUsePrimaryDoviLibplacebo() && !residentDovi &&
+            (doviLibplaceboFilter_ || !dolbyVisionBridgeReady_.load() ||
+             av_frame_get_side_data(frame, AV_FRAME_DATA_DOVI_METADATA))) {
             if (!softwareFrame) {
                 LogThread(LogLevel::Error,
                           L"decoder",
@@ -4730,8 +4738,6 @@ bool FfmpegVideoDecoder::ApplyPendingSeek(AVFormatContext* formatCtx,
     dolbyVisionCpuReferenceLogged_ = false;
     dolbyVisionMultiPartitionFallbackLogged_ = false;
     dolbyVisionEnhancementStartupFallbackLogged_ = false;
-    dolbyVisionEnhancementBaseOnlyDropLogged_ = false;
-    dolbyVisionEnhancementStartupMisses_ = 0;
     dolbyVisionEnhancementLastDynamicMetadataFingerprint_ = 0;
     dolbyVisionEnhancementFramesDecoded_ = 0;
 
@@ -5130,7 +5136,7 @@ VideoColorMetadata FfmpegVideoDecoder::HdrBt2020PqColorMetadata() {
     return anvil::app::HdrBt2020PqColorMetadata();
 }
 
-std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractDolbyVisionMetadata(const AVFrame* frame) {
+std::shared_ptr<DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractDolbyVisionMetadata(const AVFrame* frame) {
     if (!frame) {
         return nullptr;
     }
@@ -5162,11 +5168,12 @@ std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractDolby
     if (out->coefLog2Denom <= 0) {
         out->coefLog2Denom = 0;  // signals "no fixed-point" — coefficients already real
     }
+    if (out->coefLog2Denom >= 64) return nullptr;
     const double coefScale = out->coefLog2Denom > 0
         ? 1.0 / static_cast<double>(1ULL << out->coefLog2Denom)
         : 1.0;
 
-    // Pivot normalization range matches libplacebo: [0, 2^bl_bit_depth - 1].
+    // Native shaders use codeMax. The API 387 bridge converts to 2^bitDepth.
     const int pivotDepth = std::clamp(out->blBitDepth, 1, 16);
     const double pivotMax = static_cast<double>((1ULL << pivotDepth) - 1);
 
@@ -5312,20 +5319,20 @@ std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractDolby
             out->dmLevel5BottomOffset = ext->l5.bottom_offset;
             break;
         case 8:
-            out->dmLevel8Present = true;
-            ++out->dmLevel8Count;
-            // Keep the first L8 block in the compact summary; the level count
-            // still tells us when multiple target-display trims are present.
-            if (out->dmLevel8Count == 1) {
-                out->dmLevel8TargetDisplayIndex = ext->l8.target_display_index;
-                out->dmLevel8TrimSlope = ext->l8.trim_slope;
-                out->dmLevel8TrimOffset = ext->l8.trim_offset;
-                out->dmLevel8TrimPower = ext->l8.trim_power;
-                out->dmLevel8TrimChromaWeight = ext->l8.trim_chroma_weight;
-                out->dmLevel8TrimSaturationGain = ext->l8.trim_saturation_gain;
-                out->dmLevel8MsWeight = ext->l8.ms_weight;
-                out->dmLevel8TargetMidContrast = ext->l8.target_mid_contrast;
-                out->dmLevel8ClipTrim = ext->l8.clip_trim;
+            if (out->dmLevel8Count < anvil::playback::kDoviMaxTrimTargets) {
+                out->dmLevel8Present = true;
+                const auto& t = ext->l8;
+                out->level8[out->dmLevel8Count++] = {
+                    t.target_display_index, t.trim_slope, t.trim_offset, t.trim_power,
+                    t.trim_chroma_weight, t.trim_saturation_gain, t.ms_weight,
+                    t.target_mid_contrast, t.clip_trim};
+            }
+            break;
+        case 10:
+            if (out->dmLevel10Count < anvil::playback::kDoviMaxTrimTargets) {
+                const auto& t = ext->l10;
+                out->level10[out->dmLevel10Count++] = {
+                    t.target_display_index, t.target_max_pq, t.target_min_pq, t.target_primary_index};
             }
             break;
         case 254:
@@ -5348,16 +5355,13 @@ std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractFrame
     if (!metadata) {
         return nullptr;
     }
-    // Seed with stream-level configuration (not present in per-frame metadata).
-    // shared_ptr<const> prevents in-place mutation, so copy-construct a mutable
-    // version, patch the stream fields, and re-wrap.
-    auto seeded = std::make_shared<DolbyVisionFrameMetadata>(*metadata);
-    seeded->profile = dolbyVisionProfile_;
-    seeded->level = dolbyVisionLevel_;
-    seeded->compatibilityId = dolbyVisionCompatId_;
-    seeded->elPresent = dolbyVisionElPresent_;
-    seeded->blPresent = dolbyVisionBlPresent_;
-    return seeded;
+    // Complete the metadata before handing out immutable references.
+    metadata->profile = dolbyVisionProfile_;
+    metadata->level = dolbyVisionLevel_;
+    metadata->compatibilityId = dolbyVisionCompatId_;
+    metadata->elPresent = dolbyVisionElPresent_;
+    metadata->blPresent = dolbyVisionBlPresent_;
+    return metadata;
 }
 
 std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractEnhancementDolbyVisionMetadata(const AVFrame* frame) {
@@ -5366,13 +5370,12 @@ std::shared_ptr<const DolbyVisionFrameMetadata> FfmpegVideoDecoder::ExtractEnhan
         return nullptr;
     }
 
-    auto seeded = std::make_shared<DolbyVisionFrameMetadata>(*metadata);
-    seeded->profile = dolbyVisionEnhancementProfile_;
-    seeded->level = dolbyVisionEnhancementLevel_;
-    seeded->compatibilityId = dolbyVisionEnhancementCompatId_;
-    seeded->elPresent = dolbyVisionEnhancementElPresent_;
-    seeded->blPresent = dolbyVisionEnhancementBlPresent_;
-    return seeded;
+    metadata->profile = dolbyVisionEnhancementProfile_;
+    metadata->level = dolbyVisionEnhancementLevel_;
+    metadata->compatibilityId = dolbyVisionEnhancementCompatId_;
+    metadata->elPresent = dolbyVisionEnhancementElPresent_;
+    metadata->blPresent = dolbyVisionEnhancementBlPresent_;
+    return metadata;
 }
 
 bool FfmpegVideoDecoder::IsSupportedHardwareTextureFormat(const DXGI_FORMAT format) {

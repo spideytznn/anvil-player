@@ -54,7 +54,7 @@ if exist "$(ProjectDir)webui\package.json" npm --prefix "$(ProjectDir)webui" run
       <Command>xcopy "$(ProjectDir)assets\*" "$(OutDir)assets\" /Y /I /E /D
 xcopy "$(SolutionDir)third_party\ffmpeg\bin\*.dll" "$(OutDir)" /Y /I /D
 xcopy "$(SolutionDir)third_party\libass\bin\*.dll" "$(OutDir)" /Y /I /D
-if exist "$(SolutionDir)third_party\libplacebo\bin\*.dll" xcopy "$(SolutionDir)third_party\libplacebo\bin\*.dll" "$(OutDir)" /Y /I /D
+if exist "$(SolutionDir)third_party\libplacebo\bin\libplacebo-387.dll" xcopy "$(SolutionDir)third_party\libplacebo\bin\libplacebo-387.dll" "$(OutDir)" /Y /I /D
 xcopy "$(SolutionDir)third_party\onnxruntime-directml\bin\$(Platform)\*.dll" "$(OutDir)" /Y /I /D
 if exist "$(ProjectDir)webui\dist\index.html" xcopy "$(ProjectDir)webui\dist\*" "$(OutDir)webui\" /Y /I /E /D
 if exist "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVersionRuntime.150.0.4078.48.x64\msedgewebview2.exe" xcopy "$(SolutionDir)third_party\webview2-runtime\Microsoft.WebView2.FixedVersionRuntime.150.0.4078.48.x64\*" "$(OutDir)WebView2Runtime\" /Y /I /E /D</Command>

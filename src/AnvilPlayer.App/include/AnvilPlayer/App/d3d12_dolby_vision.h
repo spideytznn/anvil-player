@@ -51,6 +51,7 @@ enum class DoviDisplayTrimSource {
 
 struct DoviDisplayTrim {
     bool enabled = false;
+    int targetIndex = -1;
     DoviDisplayTrimSource source = DoviDisplayTrimSource::None;
     bool includesLevel3 = false;
     float slope = 1.0f;
@@ -67,6 +68,9 @@ struct DoviDisplayTrim {
 DoviDisplayTrim SelectDoviDisplayTrim(
     const anvil::playback::DolbyVisionFrameMetadata* metadata,
     float targetPeakNits) noexcept;
+
+void FillDoviTrimConstants(DoviShaderConstantsPair& constants, std::size_t endpoint,
+                           const NativeVideoFrame& frame, float targetPeakNits) noexcept;
 
 void FillDoviShaderConstants(DoviShaderConstantsPair& constants,
                              std::size_t endpoint,

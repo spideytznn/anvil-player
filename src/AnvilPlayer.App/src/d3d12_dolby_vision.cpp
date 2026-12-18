@@ -33,6 +33,42 @@ float OptionalTrimDelta(const int value) noexcept {
     return value == 0 ? 0.0f : TrimDelta(value);
 }
 
+// Dolby home target IDs (distinct from mastering IDs). Custom L10 definitions
+// take precedence, regardless of the order of the extension blocks.
+float DisplayPeak(const DolbyVisionFrameMetadata& metadata, uint8_t id) noexcept {
+    for (int i = 0; i < std::min(metadata.dmLevel10Count, kDoviMaxTrimTargets); ++i) {
+        const auto& t = metadata.level10[i];
+        if (t.index == id && t.maxPq > t.minPq && t.maxPq <= 4095)
+            return Pq12CodeToNits(t.maxPq);
+    }
+    switch (id) {
+    case 1: return 100.0f;
+    case 24: case 25: return 300.0f;
+    case 27: case 28: return 600.0f;
+    case 48: case 49: return 1000.0f;
+    case 37: case 38: return 2000.0f;
+    default: return 0.0f;
+    }
+}
+
+const anvil::playback::DoviLevel8* FindHomeTrim(const DolbyVisionFrameMetadata& metadata,
+                                                float peak) noexcept {
+    const anvil::playback::DoviLevel8* selected = nullptr;
+    float best = std::numeric_limits<float>::max();
+    for (int i = 0; i < std::min(metadata.dmLevel8Count, kDoviMaxTrimTargets); ++i) {
+        const auto& t = metadata.level8[i];
+        const float candidate = DisplayPeak(metadata, t.target);
+        if (!(candidate > 0.0f)) continue;
+        const float distance = std::abs(std::log2(candidate / std::max(peak, 100.0f)));
+        // Prefer BT.2020 over the paired P3 trim for the PQ swap chain.
+        if (distance < best || (distance == best && selected && t.target > selected->target)) {
+            best = distance;
+            selected = &t;
+        }
+    }
+    return selected;
+}
+
 bool NeutralTrim(const uint16_t slope, const uint16_t offset, const uint16_t power,
                  const uint16_t chroma, const uint16_t saturation, const int ms) noexcept {
     return slope == 2048 && offset == 2048 && power == 2048 && chroma == 2048 &&
@@ -59,24 +95,17 @@ DoviDisplayTrim SelectDoviDisplayTrim(const DolbyVisionFrameMetadata* metadata,
     DoviDisplayTrim trim;
     if (!metadata || !metadata->valid) return trim;
     bool usedLevel2 = false;
-    const bool useLevel8 = metadata->dmLevel8Present &&
-        !NeutralTrim(metadata->dmLevel8TrimSlope, metadata->dmLevel8TrimOffset,
-                     metadata->dmLevel8TrimPower, metadata->dmLevel8TrimChromaWeight,
-                     metadata->dmLevel8TrimSaturationGain, metadata->dmLevel8MsWeight);
-    if (useLevel8) {
-        ApplyTrimCodes(trim, metadata->dmLevel8TrimSlope, metadata->dmLevel8TrimOffset,
-                       metadata->dmLevel8TrimPower, metadata->dmLevel8TrimChromaWeight,
-                       metadata->dmLevel8TrimSaturationGain, metadata->dmLevel8MsWeight);
+    if (const auto* t = FindHomeTrim(*metadata, targetPeakNits)) {
+        // Neutral L8 is deliberate. Do not stack a compatibility L2 over it.
+        trim.targetIndex = t->target;
         trim.source = DoviDisplayTrimSource::Level8;
-        trim.midContrast = std::clamp(
-            trim.midContrast + OptionalTrimDelta(metadata->dmLevel8TargetMidContrast) * 0.35f,
-            -0.20f, 0.20f);
-        trim.clip = std::clamp(OptionalTrimDelta(metadata->dmLevel8ClipTrim) * 0.40f,
-                               -0.18f, 0.18f);
-    } else if (metadata->dmLevel3Present && metadata->dmLevel8Present) {
-        // Match the old D3D11 CMv4 rule. L2 is a CMv2.9 compatibility
-        // derivative; when a CMv4 stream carries neutral L8 plus L3, L3 must
-        // drive the scene instead of falling back to the much stronger L2.
+        if (!NeutralTrim(t->slope, t->offset, t->power, t->chroma, t->saturation, t->ms) ||
+            OptionalTrimDelta(t->midContrast) != 0 || OptionalTrimDelta(t->clip) != 0) {
+            ApplyTrimCodes(trim, t->slope, t->offset, t->power, t->chroma, t->saturation, t->ms);
+            trim.midContrast = std::clamp(
+                trim.midContrast + OptionalTrimDelta(t->midContrast) * 0.35f, -0.20f, 0.20f);
+            trim.clip = std::clamp(OptionalTrimDelta(t->clip) * 0.40f, -0.18f, 0.18f);
+        }
     } else if (metadata->dmLevel2Present && metadata->dmLevel2Count > 0) {
         int selected = 0;
         float distance = std::numeric_limits<float>::max();
@@ -117,6 +146,24 @@ DoviDisplayTrim SelectDoviDisplayTrim(const DolbyVisionFrameMetadata* metadata,
     return trim;
 }
 
+void FillDoviTrimConstants(DoviShaderConstantsPair& dc, const std::size_t endpoint,
+                           const NativeVideoFrame& frame, const float targetPeakNits) noexcept {
+    if (endpoint >= 2) return;
+    const auto* source = frame.enhancementDovi && frame.enhancementDovi->valid
+        ? frame.enhancementDovi.get() : frame.dovi.get();
+    const DoviDisplayTrim trim = SelectDoviDisplayTrim(source, targetPeakNits);
+    dc.trimA[endpoint][0] = trim.enabled ? 1.0f : 0.0f;
+    dc.trimA[endpoint][1] = trim.slope;
+    dc.trimA[endpoint][2] = trim.offset;
+    dc.trimA[endpoint][3] = trim.power;
+    dc.trimB[endpoint][0] = trim.saturation;
+    dc.trimB[endpoint][1] = trim.chromaWeight;
+    dc.trimB[endpoint][2] = trim.msWeight;
+    dc.trimB[endpoint][3] = trim.midOffset;
+    dc.trimC[endpoint][0] = trim.midContrast;
+    dc.trimC[endpoint][1] = trim.clip;
+}
+
 void FillDoviShaderConstants(DoviShaderConstantsPair& dc,
                              const std::size_t endpoint,
                              const NativeVideoFrame& frame,
@@ -139,12 +186,11 @@ void FillDoviShaderConstants(DoviShaderConstantsPair& dc,
     dc.trimD[endpoint][3] = frame.color.range ==
         anvil::playback::VideoColorRange::Full ? 1.0f : 0.0f;
 
-    const bool p7 = frame.HasEnhancementD3D12Texture() && frame.enhancementDovi &&
-                    frame.enhancementDovi->valid;
-    const DolbyVisionFrameMetadata* source = p7
+    const DolbyVisionFrameMetadata* source = frame.enhancementDovi && frame.enhancementDovi->valid
         ? frame.enhancementDovi.get()
         : (frame.dovi && frame.dovi->valid ? frame.dovi.get() : nullptr);
     if (!source) return;
+    const bool p7 = frame.HasEnhancementD3D12Texture() && source->HasFelResidual();
     const DolbyVisionFrameMetadata& dovi = *source;
     for (int c = 0; c < 3; ++c) {
         const auto& curve = dovi.curves[c];
@@ -211,17 +257,7 @@ void FillDoviShaderConstants(DoviShaderConstantsPair& dc,
     dc.signalMeta[endpoint][2] = static_cast<float>(dovi.compatibilityId);
     dc.signalMeta[endpoint][3] = TextureSampleScale(dovi.blBitDepth);
 
-    const DoviDisplayTrim trim = SelectDoviDisplayTrim(source, targetPeakNits);
-    dc.trimA[endpoint][0] = trim.enabled ? 1.0f : 0.0f;
-    dc.trimA[endpoint][1] = trim.slope;
-    dc.trimA[endpoint][2] = trim.offset;
-    dc.trimA[endpoint][3] = trim.power;
-    dc.trimB[endpoint][0] = trim.saturation;
-    dc.trimB[endpoint][1] = trim.chromaWeight;
-    dc.trimB[endpoint][2] = trim.msWeight;
-    dc.trimB[endpoint][3] = trim.midOffset;
-    dc.trimC[endpoint][0] = trim.midContrast;
-    dc.trimC[endpoint][1] = trim.clip;
+    FillDoviTrimConstants(dc, endpoint, frame, targetPeakNits);
     dc.trimC[endpoint][2] = 0.0f;
     dc.trimC[endpoint][3] = 0.0f;
     dc.trimD[endpoint][0] = 1.0f;
@@ -351,6 +387,20 @@ float3 dovi_compose_p7_fel(int f, float3 blPixel, float3 blChroma, float3 fel) {
     float3 merged=clamp(mappedCode+residual,0.0,65535.0);
     return float3(dovi_vdr_code(f,merged.x),dovi_vdr_code(f,merged.y),dovi_vdr_code(f,merged.z));
 }
+// Roll off chroma near the RGB cube boundary along a constant-luma ray.
+// The knee has unit slope and leaves neutral and moderate colors untouched.
+float3 dovi_gamut(float3 rgb, float3 weights, float peak) {
+    float y=clamp(dot(rgb,weights),0.0,peak);
+    float3 c=rgb-y.xxx;
+    float extent=max(max(c.x,max(c.y,c.z))/max(peak-y,0.00001),
+                    -min(c.x,min(c.y,c.z))/max(y,0.00001));
+    const float knee=0.94;
+    if(extent>knee) {
+        float excess=extent-knee;
+        c*=(knee+excess*(1.0-knee)/(1.0-knee+excess))/extent;
+    }
+    return clamp(y.xxx+c,0.0,peak);
+}
 float3 dovi_apply_display_trim(int f, float3 nits, float targetPeak) {
     if (doviTrimA[f].x<0.5) return nits;
     // Keep the old known-good D3D11 domain exactly: creative trim parameters
@@ -368,10 +418,10 @@ float3 dovi_apply_display_trim(int f, float3 nits, float targetPeak) {
     outputLuma=pow(max(outputLuma,0.0),max(doviTrimA[f].w,0.05));
     float clipMask=smoothstep(0.62,1.0,outputLuma);
     outputLuma=saturate(outputLuma+doviTrimC[f].y*clipMask*(1.0-outputLuma)*0.45);
-    float3 color=saturate(src*(outputLuma/max(l,0.0001)));
+    float3 color=src*(outputLuma/max(l,0.0001));
     float gray=saturate(dot(color,float3(0.2627,0.6780,0.0593)));
     float saturation=clamp(doviTrimB[f].x*lerp(1.0,doviTrimB[f].y,0.25)*lerp(1.0,doviTrimB[f].z,0.10),0.75,1.25);
-    color=saturate(gray.xxx+(color-gray.xxx)*saturation);
+    color=dovi_gamut(gray.xxx+(color-gray.xxx)*saturation,float3(0.2627,0.6780,0.0593),1.0);
     return dovi_pq_to_nits(color);
 }
 )DOVI";

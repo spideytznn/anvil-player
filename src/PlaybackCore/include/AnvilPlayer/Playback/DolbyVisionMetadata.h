@@ -17,7 +17,26 @@ constexpr int kDoviNumComponents = 3;    // I, Ct, Cp
 constexpr int kDoviMaxPivots = kDoviMaxPieces + 1;          // 9
 constexpr int kDoviMmrCoeffsPerOrder = 7;                    // 7 coefficients per MMR order term
 constexpr int kDoviMmrMaxTerms = 3;                          // order - 1, i.e. up to 3 terms
-constexpr int kDoviMaxTrimTargets = 4;                       // compact L2 target trims kept for display mapping
+constexpr int kDoviMaxTrimTargets = 32;  // AV_DOVI_MAX_EXT_BLOCKS
+
+struct DoviLevel8 {
+    uint8_t target = 0;
+    uint16_t slope = 2048;
+    uint16_t offset = 2048;
+    uint16_t power = 2048;
+    uint16_t chroma = 2048;
+    uint16_t saturation = 2048;
+    uint16_t ms = 2048;
+    uint16_t midContrast = 0;
+    uint16_t clip = 0;
+};
+
+struct DoviTargetDisplay {
+    uint8_t index = 0;
+    uint16_t maxPq = 0;
+    uint16_t minPq = 0;
+    uint8_t primaryIndex = 0;
+};
 
 // Reshaping method for a single piece-wise segment of one component.
 enum class DoviMappingMethod {
@@ -165,15 +184,9 @@ struct DolbyVisionFrameMetadata {
     uint16_t dmLevel5RightOffset = 0;
     uint16_t dmLevel5TopOffset = 0;
     uint16_t dmLevel5BottomOffset = 0;
-    uint8_t dmLevel8TargetDisplayIndex = 0;
-    uint16_t dmLevel8TrimSlope = 0;
-    uint16_t dmLevel8TrimOffset = 0;
-    uint16_t dmLevel8TrimPower = 0;
-    uint16_t dmLevel8TrimChromaWeight = 0;
-    uint16_t dmLevel8TrimSaturationGain = 0;
-    uint16_t dmLevel8MsWeight = 0;
-    uint16_t dmLevel8TargetMidContrast = 0;
-    uint16_t dmLevel8ClipTrim = 0;
+    DoviLevel8 level8[kDoviMaxTrimTargets] = {};
+    int dmLevel10Count = 0;
+    DoviTargetDisplay level10[kDoviMaxTrimTargets] = {};
     uint64_t dynamicMetadataFingerprint = 0;
 
     bool valid = false;                 // true if metadata was successfully extracted for this frame

@@ -51,6 +51,7 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="..\AnvilPlayer.App\src\color_metadata_util.cpp" />
     <ClCompile Include="..\AnvilPlayer.App\src\hdr10plus_mapping.cpp" />
+    <ClCompile Include="..\AnvilPlayer.App\src\d3d12_dolby_vision.cpp" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\PlaybackCore\PlaybackCore.vcxproj">

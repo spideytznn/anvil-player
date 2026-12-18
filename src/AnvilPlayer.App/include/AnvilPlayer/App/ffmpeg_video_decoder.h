@@ -378,7 +378,6 @@ private:
     static constexpr std::size_t kMaxDolbyVisionEnhancementQueuedFrames = 12;
     static constexpr std::size_t kMaxDolbyVisionEnhancementQueuedBytes = kEnhancementMemoryBudgetBytes;
     static constexpr std::chrono::milliseconds kDolbyVisionEnhancementMatchDelta{80};
-    static constexpr std::chrono::milliseconds kDolbyVisionEnhancementPairDelta{8};
     static constexpr std::chrono::milliseconds kMinFrameEarlyTolerance{2};
     static constexpr std::chrono::milliseconds kMaxFrameEarlyTolerance{6};
     static constexpr std::chrono::milliseconds kFrameLateDropThreshold{120};
@@ -529,7 +528,7 @@ private:
     static anvil::playback::VideoColorMetadata HdrBt2020PqColorMetadata();
     // Extracts Dolby Vision reshaping metadata from AV_FRAME_DATA_DOVI_METADATA
     // side data. Returns nullptr if the frame has no DV metadata.
-    static std::shared_ptr<const anvil::playback::DolbyVisionFrameMetadata> ExtractDolbyVisionMetadata(const AVFrame* frame);
+    static std::shared_ptr<anvil::playback::DolbyVisionFrameMetadata> ExtractDolbyVisionMetadata(const AVFrame* frame);
     // Frame-level DV metadata extraction, seeded with stream-level config
     // (profile/level/compat_id/el/bl flags from AV_PKT_DATA_DOVI_CONF, which
     // are not present in per-frame AV_FRAME_DATA_DOVI_METADATA).
@@ -637,8 +636,6 @@ private:
     bool dolbyVisionCpuReferenceLogged_ = false;
     bool dolbyVisionMultiPartitionFallbackLogged_ = false;
     bool dolbyVisionEnhancementStartupFallbackLogged_ = false;
-    bool dolbyVisionEnhancementBaseOnlyDropLogged_ = false;
-    int dolbyVisionEnhancementStartupMisses_ = 0;
     uint64_t dolbyVisionEnhancementLastDynamicMetadataFingerprint_ = 0;
     uint64_t dolbyVisionEnhancementFramesDecoded_ = 0;
     int dolbyVisionEnhancementStreamIndex_ = -1;

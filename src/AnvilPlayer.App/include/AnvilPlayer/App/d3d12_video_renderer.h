@@ -94,6 +94,7 @@ private:
         // Full presentation-resolution libplacebo endpoints. RIFE still runs at
         // its latency-oriented tensor size, while final HDR luminance is sampled
         // from these immutable originals so fullscreen scaling cannot pulse.
+        bool dolbyVision = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> luminanceLeft;
         Microsoft::WRL::ComPtr<ID3D12Resource> luminanceRight;
         std::size_t capacityBytes = 0;
@@ -358,6 +359,14 @@ private:
     std::atomic_bool interpolationRequested_{false};
     std::thread mlInitializationThread_;
     std::unique_ptr<NativeVideoFrame> tensorPreviousFrame_;
+    // D3D11On12 returns before its graphics work completes. Keep both decoder
+    // leases and render targets alive even when inference skips a pair.
+    struct PendingDoviRender {
+        uint64_t ready = 0;
+        std::array<std::shared_ptr<DecodedSurface>, 4> sources;
+        std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 4> targets;
+    };
+    std::array<PendingDoviRender, 4> pendingDoviRenders_{};
     Microsoft::WRL::ComPtr<ID3D12Resource> tensorPreviousDoviTarget_;
     Microsoft::WRL::ComPtr<ID3D12Resource> tensorPreviousDoviLuminanceTarget_;
     uint64_t tensorPreviousDoviTargetTimeline_ = 0;

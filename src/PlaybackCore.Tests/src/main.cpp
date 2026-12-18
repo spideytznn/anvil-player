@@ -9,6 +9,7 @@
 #include "AnvilPlayer/App/color_metadata_util.h"
 #include "AnvilPlayer/App/display_hdr.h"
 #include "AnvilPlayer/App/dovi_packet_splitter.h"
+#include "AnvilPlayer/App/d3d12_dolby_vision.h"
 #include "AnvilPlayer/App/hdr10plus_mapping.h"
 #include "AnvilPlayer/App/emby_report_relay.h"
 #include "AnvilPlayer/App/frame_interpolation_policy.h"
@@ -315,6 +316,44 @@ void TestYuvChromaSiting() {
     AssertNear(sampling[3], -0.5f / 1088);
 }
 
+void TestDoviDisplayTrimTargets() {
+    using namespace anvil::app;
+    auto meta = std::make_shared<anvil::playback::DolbyVisionFrameMetadata>();
+    meta->valid = true;
+    meta->dmLevel8Present = true;
+    meta->dmLevel8Count = 5;
+    meta->level8[0].target = 49;
+    meta->level8[1].target = 28;
+    meta->level8[1].slope = 2160;
+    meta->level8[2].target = 27;
+    meta->level8[3].target = 1;
+    meta->level8[4].target = 255;
+    meta->dmLevel2Present = true;
+    meta->dmLevel2Count = 1;
+    const auto sdr = SelectDoviDisplayTrim(meta.get(), 100);
+    assert(sdr.targetIndex == 1 && !sdr.enabled);
+    const auto hdr = SelectDoviDisplayTrim(meta.get(), 620);
+    assert(hdr.targetIndex == 28 && hdr.enabled && hdr.slope > 1);
+    assert(SelectDoviDisplayTrim(meta.get(), 1000).targetIndex == 49);
+    meta->dmLevel10Count = 1;
+    meta->level10[0] = {255, 2540, 0, 2}; // ~300 nits
+    meta->level8[4].midContrast = 2200;
+    std::swap(meta->level8[0], meta->level8[4]);
+    const auto custom = SelectDoviDisplayTrim(meta.get(), 300);
+    assert(custom.targetIndex == 255 && custom.midContrast > 0);
+    assert(SelectDoviDisplayTrim(meta.get(), 600).targetIndex == 28);
+    NativeVideoFrame mel;
+    mel.enhancementDovi = meta;
+    DoviShaderConstantsPair dc{};
+    FillDoviShaderConstants(dc, 0, mel, 100);
+    FillDoviShaderConstants(dc, 1, mel, 600);
+    assert(dc.signalMeta[0][0] == 1 && dc.composerMeta[0][0] == 0);
+    assert(dc.trimA[0][0] == 0 && dc.trimA[1][0] == 1);
+    meta->dmLevel8Count = 1;
+    meta->level8[0].target = 42;
+    assert(SelectDoviDisplayTrim(meta.get(), 100).source == DoviDisplayTrimSource::Level2);
+}
+
 void TestYuvShaderConversion() {
     // WARP makes the shader regression deterministic on machines without a
     // discrete GPU. Use the exact shader source used by graphics and compute.
@@ -329,7 +368,8 @@ void TestYuvShaderConversion() {
     };
     check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
                             D3D11_SDK_VERSION, &device, nullptr, &context));
-    const std::string shader = std::string(anvil::app::kYuvSamplingHlsl) + R"(
+    const std::string shader = std::string(anvil::app::kYuvSamplingHlsl) +
+        std::string(anvil::app::D3D12DolbyVisionHlsl()) + R"(
 RWBuffer<float4> results : register(u0);
 Texture2DArray<float> luma : register(t0);
 Texture2DArray<float2> chroma : register(t1);
@@ -353,6 +393,12 @@ void main() {
                                       visible, sampling, float2(0.5,1), nv12), 1);
     results[8] = float4(sample_yuv420(luma, chroma, clampLinear, float2(0.499,0.25),
                                       visible, sampling, float2(0.01,0.01), nv12), 1);
+    float3 weights = float3(0.2126,0.7152,0.0722);
+    results[9] = float4(dovi_gamut(float3(50,50,50),weights,100),1);
+    float3 test = float3(155,45,-25);
+    float3 compressed = dovi_gamut(test,weights,100);
+    results[10] = float4(dot(compressed-test,weights),
+                         any(compressed<0) ? 1 : 0,any(compressed>100) ? 1 : 0,1);
 })";
     ComPtr<ID3DBlob> compiled;
     check(D3DCompile(shader.data(), shader.size(), nullptr, nullptr, nullptr, "main",
@@ -361,7 +407,7 @@ void main() {
     check(device->CreateComputeShader(compiled->GetBufferPointer(), compiled->GetBufferSize(),
                                       nullptr, &compute));
     context->CSSetShader(compute.Get(), nullptr, 0);
-    constexpr float expected[]{0, 1, 0, 1, 0.5f, 1, 1, 0.5f, 1};
+    constexpr float expected[]{0, 1, 0, 1, 0.5f, 1, 1, 0.5f, 1, 50, 0};
     D3D11_BUFFER_DESC buffer{};
     buffer.ByteWidth = sizeof(expected) * 4;
     buffer.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
@@ -1311,6 +1357,7 @@ int main() {
     TestSoftwareYuvUploadLayoutContract();
     TestSoftware420Upload();
     TestYuvChromaSiting();
+    TestDoviDisplayTrimTargets();
     TestYuvShaderConversion();
     TestWasapiEndpointClockMath();
     TestNetworkRebufferPolicyHysteresis();

@@ -110,6 +110,7 @@ public:
     // domain used by the HDR interpolation model.
     TensorPreprocessResult SubmitScRgbPair(ID3D12Resource* first,
                                            ID3D12Resource* second,
+                                           const DoviShaderConstantsPair& trims,
                                            TensorShape outputShape,
                                            float interpolationT,
                                            uint64_t epoch,
