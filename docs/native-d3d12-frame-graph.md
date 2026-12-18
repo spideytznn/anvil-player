@@ -128,7 +128,7 @@ RPU path remains active.
 
 ### libplacebo D3D12 interop
 
-The packaged libplacebo API 371 renderer is selected by default. Set
+The packaged libplacebo API 387 renderer is selected by default. Set
 `ANVIL_DOVI_LIBPLACEBO_D3D12=0` to disable it for driver diagnostics.
 libplacebo has no native D3D12 backend, so the adapter creates a
 D3D11On12 device on the application's existing D3D12 graphics queue. It wraps

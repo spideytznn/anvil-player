@@ -1,6 +1,6 @@
 param(
     [string]$Msys2Root = $(if ($env:MSYS2_ROOT) { $env:MSYS2_ROOT } else { 'C:\msys64' }),
-    [string]$Commit = 'a7a18af88ff0a17c04840dcb3246047bb6b46df3',
+    [string]$Commit = '275f7dea27924cdd34ab2e6c20e448b6bc4fab65',
     [switch]$SkipPackageInstall
 )
 
@@ -106,6 +106,7 @@ Cflags: -I$ucrt64Pc/include/spirv_cross
     $installMsys = Convert-ToMsysPath $install
     $pkgConfigMsys = Convert-ToMsysPath $pkgConfig
     $buildCommands = @"
+set -e
 export PKG_CONFIG_PATH='${pkgConfigMsys}:/ucrt64/lib/pkgconfig'
 export LDFLAGS='-static-libgcc -static-libstdc++ -static'
 meson setup '$buildMsys' '$sourceMsys' --prefix='$installMsys' --buildtype=release -Dstrip=true -Dtests=false -Ddemos=false -Dbench=false -Dvulkan=disabled -Dopengl=disabled -Dd3d11=enabled -Ddovi=enabled -Dlibdovi=disabled -Dshaderc=enabled -Dglslang=disabled -Dlcms=disabled -Dxxhash=disabled -Dunwind=disabled
@@ -118,11 +119,11 @@ meson install -C '$buildMsys'
         throw "libplacebo build failed with exit code $LASTEXITCODE"
     }
 
-    $dll = Join-Path $install 'bin\libplacebo-371.dll'
+    $dll = Join-Path $install 'bin\libplacebo-387.dll'
     $configHeader = Join-Path $install 'include\libplacebo\config.h'
     if (!(Test-Path -LiteralPath $dll) -or
-        !(Select-String -LiteralPath $configHeader -Quiet -Pattern '#define PL_API_VER 371')) {
-        throw 'The build did not produce the expected libplacebo API 371 artifacts.'
+        !(Select-String -LiteralPath $configHeader -Quiet -Pattern '#define PL_API_VER 387')) {
+        throw 'The build did not produce the expected libplacebo API 387 artifacts.'
     }
 
     $objdump = Join-Path $ucrt64 'bin\objdump.exe'
@@ -141,11 +142,11 @@ meson install -C '$buildMsys'
     New-Item -ItemType Directory -Force -Path (Split-Path $includeDestination) | Out-Null
     Copy-Item -LiteralPath (Join-Path $install 'include\libplacebo') -Destination $includeDestination -Recurse -Force
     New-Item -ItemType Directory -Force -Path (Join-Path $thirdPartyRoot 'bin') | Out-Null
-    Copy-Item -LiteralPath $dll -Destination (Join-Path $thirdPartyRoot 'bin\libplacebo-371.dll') -Force
+    Copy-Item -LiteralPath $dll -Destination (Join-Path $thirdPartyRoot 'bin\libplacebo-387.dll') -Force
     Copy-Item -LiteralPath (Join-Path $source 'LICENSE') -Destination (Join-Path $thirdPartyRoot 'LICENSE.txt') -Force
 
-    $hash = Get-FileHash (Join-Path $thirdPartyRoot 'bin\libplacebo-371.dll') -Algorithm SHA256
-    Write-Host "libplacebo API 371 ready: $($hash.Path)"
+    $hash = Get-FileHash (Join-Path $thirdPartyRoot 'bin\libplacebo-387.dll') -Algorithm SHA256
+    Write-Host "libplacebo API 387 ready: $($hash.Path)"
     Write-Host "SHA256: $($hash.Hash)"
 } finally {
     $env:MSYSTEM = $previousMsystem

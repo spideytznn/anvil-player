@@ -1,59 +1,21 @@
-# FFmpeg shared build (in-tree third-party)
+# FFmpeg shared SDK for Windows x64
 
-This directory is an in-tree copy of a prebuilt FFmpeg **shared** build used by
-`AnvilPlayer.App` for native in-process demux/decode and BGRA frame delivery to
-the D3D11 renderer.
+Anvil Player builds with the 9.1 LGPL shared SDK and uses D3D12VA, libavfilter
+and the dovi_split HEVC bitstream filter. Keep the same ABI for headers, .lib
+files and runtime DLLs. The SDK is excluded from git.
 
-It is **not** checked into git (see top-level `.gitignore`). Re-obtain it with
-the steps in "Re-obtain" below.
+The tested SDK is [n9.1-55-g7b14643730](https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-12-18-12-47/ffmpeg-n9.1-55-g7b14643730-win64-lgpl-shared-9.1.zip).
+Its archive SHA-256 is df8dc661e5fcfe83ded255c2bd48114db3491e12c10553f54761ea18eebcbc6f.
 
-## Current build
+For a fresh checkout, follow the Restore FFmpeg shared SDK step in
+[CI](../../.github/workflows/ci.yml), using a local temporary folder for
+RUNNER_TEMP. It verifies the latest 9.1 release archive against GitHub's digest.
+For installer builds, also copy LICENSE.txt from the same archive. Preserve
+this README when updating the SDK. Move old SDK folders out before updating.
 
-- Source: BtbN `FFmpeg-Builds` release `latest`
-  - <https://github.com/BtbN/FFmpeg-Builds/releases>
-- Asset: `ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip`
-- Direct URL:
-  `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip`
-- FFmpeg version (from `bin/ffmpeg.exe -version`):
-  `ffmpeg version n8.1.2-21-gce3c09c101-20260703`
-- License: LGPL v2.1+ (see `LICENSE.txt`); no GPL-only codecs.
-- SHA256 of the original zip:
-  `cc3fd6feffd4936a4fdac0b59186e4da41aba21287b26c118f76355062bfb6e2`
+- bin/ contains avcodec-63, avformat-63, avutil-61, avfilter-12, swscale-10,
+  swresample-7, avdevice-63 and the ffmpeg, ffprobe and ffplay executables.
+- include/ and lib/ supply the matching headers and import libraries.
 
-## Layout (consumed by the build)
-
-```
-third_party/ffmpeg/bin/       avcodec-62.dll, avformat-62.dll, avutil-60.dll,
-                              swscale-9.dll, swresample-6.dll, avfilter-11.dll,
-                              avdevice-62.dll, ffmpeg.exe, ffplay.exe, ffprobe.exe
-third_party/ffmpeg/include/   libavcodec/, libavformat/, libavutil/, libswscale/,
-                              libswresample/, libavfilter/, libavdevice/
-third_party/ffmpeg/lib/       avcodec.lib, avformat.lib, avutil.lib, swscale.lib,
-                              swresample.lib, avfilter.lib, avdevice.lib
-```
-
-The app links against `avformat.lib;avcodec.lib;avutil.lib;swscale.lib` and
-copies `bin/*.dll` to the output directory via a post-build step
-(see `src/AnvilPlayer.App/AnvilPlayer.App.vcxproj`).
-
-Major DLL sonames for this build: `avcodec-62`, `avformat-62`, `avutil-60`,
-`swscale-9`, `swresample-6`. If you swap in a different FFmpeg major version,
-the DLL names in the post-build `xcopy *.dll` glob still match, but check that
-the headers' `LIBAV*_VERSION_MAJOR` values line up with what the app expects.
-
-## Re-obtain
-
-The local shell on this machine has broken IPv6 DNS (resolves `github.com` to a
-bogus `fc00::78` and times out). The router runs an IPv4 transparent proxy, so
-force IPv4 when fetching from a shell:
-
-```bash
-cd third_party
-curl -4 -L -o ffmpeg-shared.zip \
-  https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip
-unzip -q ffmpeg-shared.zip
-rm -rf ffmpeg && mv ffmpeg-n8.1-latest-win64-lgpl-shared-8.1 ffmpeg
-rm ffmpeg-shared.zip
-```
-
-Verify the SHA256 matches the value above before relying on the build.
+Check availability with the bundled ffmpeg.exe -hide_banner -h bsf=dovi_split.
+Rebuild both configurations after changing major versions.

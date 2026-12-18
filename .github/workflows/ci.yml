@@ -42,7 +42,7 @@ jobs:
       - name: Restore FFmpeg shared SDK
         shell: pwsh
         run: |
-          $name = 'ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip'
+          $name = 'ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip'
           $release = Invoke-RestMethod 'https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest'
           $asset = $release.assets | Where-Object name -eq $name
           if (!$asset.digest) { throw "Missing digest for $name" }

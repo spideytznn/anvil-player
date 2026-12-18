@@ -105,7 +105,12 @@ void MapDolbyVisionMetadata(const DolbyVisionFrameMetadata& source,
         auto& output = target.comp[component];
         output.num_pivots = static_cast<std::uint8_t>(
             std::clamp(input.numPivots, 0, anvil::playback::kDoviMaxPivots));
-        std::copy_n(input.pivots, output.num_pivots, output.pivots);
+        // Native HLSL stores code/(2^N-1). API 387 expects code/2^N.
+        const int depth = std::clamp(source.blBitDepth, 1, 16);
+        const float pivotScale = 1.0f - 1.0f / static_cast<float>(1u << depth);
+        for (int pivot = 0; pivot < output.num_pivots; ++pivot) {
+            output.pivots[pivot] = input.pivots[pivot] * pivotScale;
+        }
         const int pieces = std::max(0, static_cast<int>(output.num_pivots) - 1);
         for (int piece = 0; piece < pieces; ++piece) {
             const auto& inputPiece = input.pieces[piece];
@@ -133,18 +138,12 @@ void MapDolbyVisionMetadata(const DolbyVisionFrameMetadata& source,
 
     const double coefficientScale =
         1.0 / static_cast<double>(std::uint64_t{1} << source.coefLog2Denom);
-    const double maximumElCode =
-        static_cast<double>((std::uint64_t{1} << source.elBitDepth) - 1);
     for (int component = 0; component < anvil::playback::kDoviNumComponents; ++component) {
-        const double slope = static_cast<double>(source.nlqLinearDeadzoneSlope[component]);
-        const double threshold =
-            static_cast<double>(source.nlqLinearDeadzoneThreshold[component]);
-        target.nlq[component].offset = static_cast<float>(
-            static_cast<double>(source.nlqOffset[component]) / maximumElCode);
-        target.nlq[component].deadzone_slope = static_cast<float>(
-            maximumElCode * coefficientScale * slope);
-        target.nlq[component].deadzone_threshold = static_cast<float>(
-            coefficientScale * (threshold - 0.5 * slope));
+        auto& nlq = target.nlq[component];
+        nlq.offset = static_cast<float>(source.nlqOffset[component]);
+        nlq.deadzone_slope = static_cast<float>(coefficientScale * source.nlqLinearDeadzoneSlope[component]);
+        nlq.deadzone_threshold = static_cast<float>(coefficientScale * source.nlqLinearDeadzoneThreshold[component]);
+        nlq.hdr_in_max = static_cast<float>(coefficientScale * source.nlqVdrInMax[component]);
     }
 }
 
@@ -252,7 +251,7 @@ struct LibplaceboD3D12Bridge::Impl {
         if (!configured.empty()) candidates.emplace_back(configured);
         const std::filesystem::path executableDirectory = ExecutableDirectory();
         if (!executableDirectory.empty()) {
-            candidates.push_back(executableDirectory / L"libplacebo-371.dll");
+            candidates.push_back(executableDirectory / L"libplacebo-387.dll");
             candidates.push_back(executableDirectory / L"libplacebo.dll");
         }
         for (const auto& candidate : candidates) {
@@ -266,7 +265,7 @@ struct LibplaceboD3D12Bridge::Impl {
             api.Close();
         }
         Log(LogLevel::Warning,
-            L"requested backend unavailable: libplacebo 7.371 DLL was not found or has an incompatible API");
+            L"requested backend unavailable: libplacebo 7.387 DLL was not found or has an incompatible API");
         return false;
     }
 

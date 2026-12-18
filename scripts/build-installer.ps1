@@ -132,7 +132,7 @@ Copy-Item -LiteralPath (Join-Path $root 'third_party\ffmpeg\bin\ffmpeg.exe') -De
 Copy-Item -LiteralPath (Join-Path $root 'third_party\ffmpeg\bin\ffprobe.exe') -Destination $appStage -Force
 Copy-Item -LiteralPath (Join-Path $root 'third_party\ffmpeg\bin\ffplay.exe') -Destination $appStage -Force
 Copy-Item -Path (Join-Path $root 'third_party\libass\bin\*.dll') -Destination $appStage -Force
-$libplaceboDll = Join-Path $root 'third_party\libplacebo\bin\libplacebo-371.dll'
+$libplaceboDll = Join-Path $root 'third_party\libplacebo\bin\libplacebo-387.dll'
 if (Test-Path -LiteralPath $libplaceboDll) {
     Copy-Item -LiteralPath $libplaceboDll -Destination $appStage -Force
 }
@@ -157,7 +157,7 @@ libass
 - License files are available under third_party/libass/licenses in this repository.
 
 libplacebo
-- The optional API 371 D3D11On12 Dolby Vision runtime is bundled when it has been built.
+- The optional API 387 D3D11On12 Dolby Vision runtime is bundled when it has been built.
 - License: see LIBPLACEBO-LICENSE.txt.
 
 ONNX Runtime DirectML

@@ -1,7 +1,7 @@
 # libplacebo for the optional D3D12 Dolby Vision path
 
-The tracked headers and license come from libplacebo 7.371.0 at commit
-`a7a18af88ff0a17c04840dcb3246047bb6b46df3`. The runtime DLL is generated
+The tracked headers and license come from libplacebo 7.387.0 at commit
+`275f7dea27924cdd34ab2e6c20e448b6bc4fab65`. The runtime DLL is generated
 locally and is intentionally ignored by Git.
 
 libplacebo does not expose a native D3D12 GPU backend. Anvil Player creates a
@@ -20,19 +20,19 @@ Install MSYS2 UCRT64, then run this command from the repository root:
 
 Use `-SkipPackageInstall` after the required UCRT64 packages are installed.
 The script builds shaderc, SPIRV-Cross, the C++ runtime, and winpthreads into
-`bin\libplacebo-371.dll`. Keeping those dependencies inside the DLL avoids a
+`bin\libplacebo-387.dll`. Keeping those dependencies inside the DLL avoids a
 module-name collision with the MinGW runtime already bundled for libass.
 
 ## Enable
 
-The bridge is experimental and opt-in:
+The GPU bridge is enabled when the matching DLL is available. Disable it for diagnostics:
 
 ```powershell
-$env:ANVIL_DOVI_LIBPLACEBO_D3D12 = '1'
+$env:ANVIL_DOVI_LIBPLACEBO_D3D12 = '0'
 .\x64\Debug\AnvilPlayer.App.exe --play 'D:\media\sample.mkv'
 ```
 
-Set `ANVIL_LIBPLACEBO_DLL` to an absolute API-371 DLL path to override the
+Set `ANVIL_LIBPLACEBO_DLL` to an absolute API-387 DLL path to override the
 copy next to `AnvilPlayer.App.exe`. If loading or rendering fails, the player
 keeps the native D3D12 Dolby Vision shader path active as a fallback.
 
