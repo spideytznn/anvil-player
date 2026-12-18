@@ -169,6 +169,11 @@ struct NativeVideoFrame {
         return HasEnhancementD3D12Texture() || HasEnhancementYuv();
     }
 
+    bool enhancementMatched = false;
+    bool interleavedDolbyVision = false;
+    int64_t pairPtsUs = AV_NOPTS_VALUE;
+    int64_t layerDeltaUs = 0;
+
     bool HasD3D12Texture() const {
         return d3d12Texture && width > 0 && height > 0 &&
                d3dFormat != DXGI_FORMAT_UNKNOWN;
@@ -432,6 +437,7 @@ private:
 
     struct DolbyVisionEnhancementFrame {
         std::chrono::milliseconds pts{0};
+        int64_t pairPtsUs = AV_NOPTS_VALUE;
         NativeYuvPlanes yuv;
         NativeVideoFrame gpuFrame;
         std::shared_ptr<const anvil::playback::DolbyVisionFrameMetadata> dovi;
@@ -447,7 +453,8 @@ private:
     bool OpenDolbyVisionEnhancementDecoder(AVFormatContext* formatCtx,
                                            int primaryStreamIndex,
                                            AVCodecContext*& codecCtx,
-                                           AVRational& timeBase);
+                                           AVRational& timeBase,
+                                           const AVCodecParameters* splitLayer = nullptr);
     bool OpenSubtitleDecoder(AVFormatContext* formatCtx,
                              int& subtitleStreamIndex,
                              AVRational& subtitleTimeBase,
@@ -475,7 +482,8 @@ private:
     bool PublishFrame(AVFrame* frame, AVFrame* softwareFrame, SwsContext*& swsCtx,
                       AVRational timeBase, uint64_t& serial);
     void AttachDolbyVisionEnhancementFrame(NativeVideoFrame& frame, std::chrono::milliseconds pts);
-    void TryPublishPendingDolbyVisionBaseFrame();
+    void TryPublishPendingDolbyVisionBaseFrame(bool force = false);
+    bool PairAndPublishDolbyVisionFrame(NativeVideoFrame&& frame);
     bool PublishPreparedDolbyVisionFrame(NativeVideoFrame&& frame);
     void LogDolbyVisionCpuReferenceSample(const NativeVideoFrame& frame);
     bool ShouldUsePrimaryDoviLibplacebo() const;
@@ -635,8 +643,7 @@ private:
     int dolbyVisionEnhancementCompatId_ = 0;
     bool dolbyVisionEnhancementElPresent_ = false;
     bool dolbyVisionEnhancementBlPresent_ = false;
-    std::shared_ptr<const anvil::playback::DolbyVisionFrameMetadata> latestDolbyVisionEnhancementMetadata_;
-    std::chrono::milliseconds latestDolbyVisionEnhancementMetadataPts_{0};
+    bool interleavedDolbyVision_ = false;
     std::deque<DolbyVisionEnhancementFrame> dolbyVisionEnhancementFrames_;
     // The first BL frame after open/seek can be decoded before the matching EL
     // frame reaches the bounded enhancement queue. Retain exactly one BL frame

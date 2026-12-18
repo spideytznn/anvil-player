@@ -177,6 +177,17 @@ struct DolbyVisionFrameMetadata {
     uint64_t dynamicMetadataFingerprint = 0;
 
     bool valid = false;                 // true if metadata was successfully extracted for this frame
+
+    bool HasFelResidual() const noexcept {
+        if (!valid || profile != 7 || residualDisabled || nlqMethod != DoviNlqMethod::LinearDeadzone ||
+            coefLog2Denom < 0 || coefLog2Denom > 62) return false;
+        const uint64_t unity = uint64_t{1} << coefLog2Denom;
+        for (int c = 0; c < kDoviNumComponents; ++c) {
+            if (nlqOffset[c] || nlqVdrInMax[c] != unity ||
+                nlqLinearDeadzoneSlope[c] || nlqLinearDeadzoneThreshold[c]) return true;
+        }
+        return false;
+    }
 };
 
 }  // namespace anvil::playback

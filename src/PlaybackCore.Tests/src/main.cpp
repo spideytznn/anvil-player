@@ -8,6 +8,7 @@
 #include "AnvilPlayer/Playback/PlaybackPlan.h"
 #include "AnvilPlayer/App/color_metadata_util.h"
 #include "AnvilPlayer/App/display_hdr.h"
+#include "AnvilPlayer/App/dovi_packet_splitter.h"
 #include "AnvilPlayer/App/emby_report_relay.h"
 #include "AnvilPlayer/App/frame_interpolation_policy.h"
 #include "AnvilPlayer/App/playback_timing_math.h"
@@ -20,6 +21,7 @@
 
 extern "C" {
 #include <libavutil/frame.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/hdr_dynamic_metadata.h>
 }
 
@@ -29,6 +31,7 @@ extern "C" {
 #include <cmath>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -1141,6 +1144,63 @@ void TestAudioPassthroughPlanningFallsBackToPcm() {
     assert(plan.audioReason == L"codec_not_bitstream_candidate_fallback_pcm");
 }
 
+void TestDolbyVisionLayerSplit() {
+    auto* parameters = avcodec_parameters_alloc();
+    parameters->codec_id = AV_CODEC_ID_HEVC;
+    parameters->codec_type = AVMEDIA_TYPE_VIDEO;
+    parameters->width = 3840;
+    parameters->height = 2160;
+    std::size_t size = 0;
+    auto* config = av_dovi_alloc(&size);
+    config->dv_profile = 7;
+    config->rpu_present_flag = config->bl_present_flag = config->el_present_flag = 1;
+    auto* data = av_packet_side_data_add(&parameters->coded_side_data, &parameters->nb_coded_side_data,
+        AV_PKT_DATA_DOVI_CONF, reinterpret_cast<uint8_t*>(config), size, 0);
+    assert(data);
+    anvil::app::DoviPacketSplitter splitter;
+    const bool opened = splitter.Open(parameters, {1, 90000});
+    avcodec_parameters_free(&parameters);
+    if (!opened) std::abort();
+    assert(splitter.EnhancementParameters()->width == 1920);
+    constexpr uint8_t au[]{
+        0,0,0,1, 0x02,1,0x81,
+        0,0,1, 0x7c,1,0x82,
+        0,0,1, 0x7e,1,0x02,1,0x83
+    };
+    constexpr uint8_t expectedBase[]{0,0,0,1, 0x02,1,0x81, 0,0,0,1, 0x7c,1,0x82};
+    AVPacket* packet = av_packet_alloc();
+    for (int length : {21, 13, 21}) {
+        if (av_new_packet(packet, length) < 0) std::abort();
+        std::memcpy(packet->data, au, length);
+        packet->pts = 90000;
+        packet->dts = 86000;
+        if (splitter.Split(packet) < 0) std::abort();
+        assert(packet->size == 14 && std::memcmp(packet->data, expectedBase, 14) == 0);
+        const auto* el = splitter.EnhancementPacket();
+        if (length == 21) {
+            assert(el && el->size == 7 && el->data[4] == 2 && el->data[6] == 0x83);
+            assert(el->pts == 90000 && el->dts == 86000 && packet->pts == el->pts);
+        } else {
+            assert(!el);
+        }
+        av_packet_unref(packet);
+        splitter.Flush();
+    }
+    av_packet_free(&packet);
+    anvil::playback::DolbyVisionFrameMetadata metadata;
+    metadata.profile = 7;
+    metadata.valid = true;
+    metadata.residualDisabled = false;
+    metadata.coefLog2Denom = 12;
+    metadata.nlqMethod = anvil::playback::DoviNlqMethod::LinearDeadzone;
+    for (auto& limit : metadata.nlqVdrInMax) limit = 4096;
+    assert(!metadata.HasFelResidual());
+    metadata.nlqLinearDeadzoneSlope[1] = 1;
+    assert(metadata.HasFelResidual());
+    metadata.residualDisabled = true;
+    assert(!metadata.HasFelResidual());
+}
+
 void TestHdrSignalUnits() {
     using namespace anvil::app;
     assert(SignedColorCoefficient({-4096, 8192}) == -0.5);
@@ -1253,6 +1313,7 @@ int main() {
     TestDolbyVisionPlaybackPlanPrefersSystemExtensions();
     TestDisplayMetadataPassthroughDefaults();
     TestAudioPassthroughPlanningFallsBackToPcm();
+    TestDolbyVisionLayerSplit();
     TestHdrSignalUnits();
     TestHdr10PlusFrameMetadataExtraction();
     std::cout << "PlaybackCore tests passed\n";

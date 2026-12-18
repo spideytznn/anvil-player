@@ -208,12 +208,7 @@ bool MediaHasDolbyVisionEnhancementStream(const std::optional<anvil::playback::M
     if (!MediaIsDolbyVision(media)) {
         return false;
     }
-    for (const auto& stream : media->streams) {
-        if (stream.kind == L"Video" && ContainsInsensitive(stream.details, L"EL-only")) {
-            return true;
-        }
-    }
-    return false;
+    return media->dolbyVisionSeparateEl || media->dolbyVisionInterleaved;
 }
 
 bool MediaHasHdrSignal(const std::optional<anvil::playback::MediaDescriptor>& media) {
@@ -3820,7 +3815,7 @@ bool MainWindow::NativeCmv4ToggleNeedsDecoderRefresh(const PlaybackSessionSnapsh
     if (!NativeCmv4ToggleRequiresDecoderRestart(snapshot) || !WantsCmv4Approx(settings)) {
         return false;
     }
-    if (heldNativeFrame_.has_value() && heldNativeFrame_->HasEnhancementSurface()) {
+    if (heldNativeFrame_.has_value() && heldNativeFrame_->enhancementMatched) {
         return false;
     }
     return !nativeVideoDecoder_ ||

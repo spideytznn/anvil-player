@@ -78,20 +78,6 @@ const DolbyVisionFrameMetadata* RenderMetadata(const NativeVideoFrame& frame) no
     return frame.dovi && frame.dovi->valid ? frame.dovi.get() : nullptr;
 }
 
-bool IsTrivialNlq(const DolbyVisionFrameMetadata& metadata) noexcept {
-    if (metadata.coefLog2Denom < 0 || metadata.coefLog2Denom > 62) return true;
-    const std::uint64_t unity = std::uint64_t{1} << metadata.coefLog2Denom;
-    for (int component = 0; component < anvil::playback::kDoviNumComponents; ++component) {
-        if (metadata.nlqOffset[component] != 0 ||
-            metadata.nlqVdrInMax[component] != unity ||
-            metadata.nlqLinearDeadzoneSlope[component] != 0 ||
-            metadata.nlqLinearDeadzoneThreshold[component] != 0) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void MapDolbyVisionMetadata(const DolbyVisionFrameMetadata& source,
                             const bool hasEnhancementLayer,
                             pl_dovi_metadata& target) noexcept {
@@ -130,9 +116,7 @@ void MapDolbyVisionMetadata(const DolbyVisionFrameMetadata& source,
         }
     }
 
-    target.nlq_active = hasEnhancementLayer && !source.residualDisabled &&
-        source.nlqMethod == DoviNlqMethod::LinearDeadzone && !IsTrivialNlq(source) &&
-        source.coefLog2Denom >= 0 && source.coefLog2Denom <= 62 &&
+    target.nlq_active = hasEnhancementLayer && source.HasFelResidual() &&
         source.elBitDepth > 0 && source.elBitDepth < 31;
     if (!target.nlq_active) return;
 
@@ -565,9 +549,13 @@ bool LibplaceboD3D12Bridge::RenderDolbyVision(
     impl_->on12Device->AcquireWrappedResources(compact.data(), acquiredCount);
     constexpr float clearColor[4]{};
     impl_->d3d11Context->ClearRenderTargetView(targetView.Get(), clearColor);
+    // Use RPU L1 peaks. Combining a histogram compute pass with FEL in
+    // D3D11On12 can exceed the shader's UAV binding limit.
+    pl_render_params renderParams = *impl_->api.defaultRenderParams;
+    renderParams.peak_detect_params = nullptr;
     const bool rendered = impl_->api.renderImage(
         impl_->renderer, &source.description, &destination.description,
-        impl_->api.defaultRenderParams);
+        &renderParams);
     impl_->api.gpuFlush(impl_->d3d11->gpu);
     impl_->on12Device->ReleaseWrappedResources(compact.data(), acquiredCount);
     impl_->d3d11Context->Flush();

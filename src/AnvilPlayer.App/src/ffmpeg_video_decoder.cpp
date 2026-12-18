@@ -1,6 +1,7 @@
 #include "AnvilPlayer/App/ffmpeg_video_decoder.h"
 
 #include "AnvilPlayer/App/color_math.h"
+#include "AnvilPlayer/App/dovi_packet_splitter.h"
 #include "AnvilPlayer/App/color_metadata_util.h"
 #include "AnvilPlayer/App/libass_subtitle_renderer.h"
 #include "AnvilPlayer/App/software_yuv_frame.h"
@@ -256,6 +257,12 @@ bool PackYuv420P10FrameToP010(const AVFrame* frame,
     out.bitDepth = 10;
     out.data = std::move(buffer);
     return true;
+}
+
+int64_t LayerPresentationTimeUs(const AVFrame* frame, const AVRational timeBase) noexcept {
+    const int64_t pts = frame->best_effort_timestamp == AV_NOPTS_VALUE
+        ? frame->pts : frame->best_effort_timestamp;
+    return pts == AV_NOPTS_VALUE ? pts : av_rescale_q(pts, timeBase, {1, 1000000});
 }
 
 bool DoviSingleNlqPartition(const DolbyVisionFrameMetadata& metadata) {
@@ -1041,8 +1048,8 @@ bool FfmpegVideoDecoder::Start(const std::filesystem::path& mediaPath,
     dolbyVisionEnhancementCompatId_ = 0;
     dolbyVisionEnhancementElPresent_ = false;
     dolbyVisionEnhancementBlPresent_ = false;
-    latestDolbyVisionEnhancementMetadata_.reset();
-    latestDolbyVisionEnhancementMetadataPts_ = std::chrono::milliseconds{0};
+
+
     dolbyVisionEnhancementFrames_.clear();
     pendingDolbyVisionBaseFrame_.reset();
     subtitleCanvasWidth_ = 0;
@@ -1173,8 +1180,8 @@ void FfmpegVideoDecoder::Stop() {
         std::scoped_lock lock(mutex_);
         retiredReusableBuffers.swap(reusableBgraBuffers_);
     }
-    latestDolbyVisionEnhancementMetadata_.reset();
-    latestDolbyVisionEnhancementMetadataPts_ = std::chrono::milliseconds{0};
+
+
     doviLibplaceboFilter_.reset();
     sharedD3D12Device_.Reset();
     subtitleAssRenderer_.reset();
@@ -1600,7 +1607,7 @@ bool FfmpegVideoDecoder::WaitForEnhancementPreroll(const std::chrono::millisecon
             const auto enhanced = std::find_if(frameQueue_.begin(), frameQueue_.end(), [minPts](const NativeVideoFrame& frame) {
                 constexpr std::chrono::milliseconds kBehindTolerance{120};
                 constexpr std::chrono::milliseconds kAheadTolerance{500};
-                return frame.HasEnhancementSurface() &&
+                return frame.enhancementMatched &&
                        frame.pts + kBehindTolerance >= minPts &&
                        frame.pts <= minPts + kAheadTolerance;
             });
@@ -1625,7 +1632,7 @@ bool FfmpegVideoDecoder::WaitForEnhancementPreroll(const std::chrono::millisecon
                 UpdateBufferedStatsLocked();
                 ready = true;
             } else if (!publishReadyFrame &&
-                       LatestFrameLocked().HasEnhancementSurface() &&
+                       LatestFrameLocked().enhancementMatched &&
                        closeToTarget(LatestFrameLocked())) {
                 ready = true;
             } else if (!frameQueue_.empty()) {
@@ -1717,6 +1724,8 @@ int FfmpegVideoDecoder::SelectVideoStream(AVFormatContext* formatCtx) const {
 void FfmpegVideoDecoder::DecodeLoop() {
     AVFormatContext* formatCtx = nullptr;
     AVCodecContext* codecCtx = nullptr;
+    DoviPacketSplitter splitter;
+    interleavedDolbyVision_ = false;
     AVCodecContext* enhancementCodecCtx = nullptr;
     AVCodecContext* subtitleCodecCtx = nullptr;
     AVBufferRef* hwDeviceCtx = nullptr;
@@ -1953,7 +1962,18 @@ void FfmpegVideoDecoder::DecodeLoop() {
 
         if (enableDolbyVisionEnhancementDecode_ &&
             selectedVideoTrackIndex_ != anvil::playback::kVideoTrackDolbyVisionEnhancement) {
-            OpenDolbyVisionEnhancementDecoder(formatCtx, videoStreamIndex, enhancementCodecCtx, enhancementTimeBase);
+            if (dolbyVisionProfile_ == 7 && dolbyVisionBlPresent_ && dolbyVisionElPresent_) {
+                if (splitter.Open(codecpar, streamTimeBase) &&
+                    OpenDolbyVisionEnhancementDecoder(formatCtx, videoStreamIndex, enhancementCodecCtx,
+                                                      enhancementTimeBase, splitter.EnhancementParameters())) {
+                    interleavedDolbyVision_ = true;
+                    LogThread(LogLevel::Info, L"decoder", L"dolby_vision_p7 input=interleaved split=bl_rpu+el");
+                } else {
+                    LogThread(LogLevel::Warning, L"decoder", L"dolby_vision_p7 fallback=base reason=split_init");
+                }
+            } else {
+                OpenDolbyVisionEnhancementDecoder(formatCtx, videoStreamIndex, enhancementCodecCtx, enhancementTimeBase);
+            }
             enhancementStreamIndex = dolbyVisionEnhancementStreamIndex_;
         } else if (enableDolbyVisionEnhancementDecode_) {
             LogThread(LogLevel::Info,
@@ -1961,7 +1981,8 @@ void FfmpegVideoDecoder::DecodeLoop() {
                       L"dolby_vision_el disabled reason=primary_stream_is_enhancement_layer");
         }
 
-        if (!OpenVideoDecoder(codec, codecpar, codecCtx, hwDeviceCtx)) {
+        const auto* baseParameters = interleavedDolbyVision_ ? splitter.BaseParameters() : codecpar;
+        if (!OpenVideoDecoder(codec, baseParameters, codecCtx, hwDeviceCtx)) {
             startupFailure = L"video decoder open failed";
             break;
         }
@@ -2406,6 +2427,19 @@ void FfmpegVideoDecoder::DecodeLoop() {
                     continue;
                 }
 
+                if (interleavedDolbyVision_) {
+                    const int result = splitter.Split(packet);
+                    if (result < 0 && !dolbyVisionEnhancementFailureLogged_) {
+                        dolbyVisionEnhancementFailureLogged_ = true;
+                        LogThread(LogLevel::Warning, L"decoder", L"dovi_split fallback=original packet error=" +
+                            FfmpegErrorString(result));
+                    }
+                    if (result >= 0 && splitter.EnhancementPacket() && dolbyVisionEnhancementActive_) {
+                        DecodeDolbyVisionEnhancementPacket(enhancementCodecCtx, splitter.EnhancementPacket(),
+                                                           enhancementFrame, enhancementTimeBase);
+                    }
+                    if (!packet->size) continue;
+                }
                 if (!cacheVideoPacket(packet)) {
                     break;
                 }
@@ -2536,6 +2570,7 @@ void FfmpegVideoDecoder::DecodeLoop() {
                 inputEof = false;
                 networkInputEnded_.store(false);
                 packetBudgetExceeded = false;
+                splitter.Flush();
                 if (!ApplyPendingSeek(formatCtx,
                                       codecCtx,
                                       subtitleCodecCtx,
@@ -2659,9 +2694,8 @@ void FfmpegVideoDecoder::DecodeLoop() {
                     ReceiveDolbyVisionEnhancementFrames(enhancementCodecCtx, enhancementFrame, enhancementTimeBase);
                 }
                 avcodec_send_packet(codecCtx, nullptr);
-                if (DrainDecoder(codecCtx, swsCtx, frame, softwareFrame, streamTimeBase, serial)) {
-                    // swsCtx may have been allocated inside DrainDecoder.
-                }
+                DrainDecoder(codecCtx, swsCtx, frame, softwareFrame, streamTimeBase, serial);
+                TryPublishPendingDolbyVisionBaseFrame(true);
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds{1});
@@ -2766,7 +2800,8 @@ bool FfmpegVideoDecoder::OpenVideoDecoder(const AVCodec* codec,
 bool FfmpegVideoDecoder::OpenDolbyVisionEnhancementDecoder(AVFormatContext* formatCtx,
                                                            const int primaryStreamIndex,
                                                            AVCodecContext*& codecCtx,
-                                                           AVRational& timeBase) {
+                                                           AVRational& timeBase,
+                                                           const AVCodecParameters* splitLayer) {
     codecCtx = nullptr;
     timeBase = AVRational{1, 1};
     dolbyVisionEnhancementActive_ = false;
@@ -2781,8 +2816,9 @@ bool FfmpegVideoDecoder::OpenDolbyVisionEnhancementDecoder(AVFormatContext* form
         return false;
     }
 
-    AVStream* enhancementStream = nullptr;
-    for (unsigned int index = 0; index < formatCtx->nb_streams; ++index) {
+    AVStream* enhancementStream = splitLayer ? formatCtx->streams[primaryStreamIndex] : nullptr;
+    const auto* program = av_find_program_from_stream(formatCtx, nullptr, primaryStreamIndex);
+    for (unsigned int index = 0; !splitLayer && index < formatCtx->nb_streams; ++index) {
         AVStream* stream = formatCtx->streams[index];
         if (!stream || !stream->codecpar ||
             stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO ||
@@ -2790,8 +2826,14 @@ bool FfmpegVideoDecoder::OpenDolbyVisionEnhancementDecoder(AVFormatContext* form
             !IsDolbyVisionEnhancementLayer(stream->codecpar)) {
             continue;
         }
+        if (program && av_find_program_from_stream(formatCtx, nullptr, stream->index) != program) continue;
+        const auto* cfg = DolbyVisionConfig(stream->codecpar);
+        if (dolbyVisionProfile_ && cfg->dv_profile != dolbyVisionProfile_) continue;
+        if (enhancementStream) {
+            LogThread(LogLevel::Warning, L"decoder", L"dolby_vision_el fallback=base reason=ambiguous_el");
+            return false;
+        }
         enhancementStream = stream;
-        break;
     }
 
     if (!enhancementStream || !enhancementStream->codecpar) {
@@ -2799,7 +2841,7 @@ bool FfmpegVideoDecoder::OpenDolbyVisionEnhancementDecoder(AVFormatContext* form
         return false;
     }
 
-    AVCodecParameters* codecpar = enhancementStream->codecpar;
+    const AVCodecParameters* codecpar = splitLayer ? splitLayer : enhancementStream->codecpar;
     const auto* dovi = DolbyVisionConfig(codecpar);
     if (!dovi) {
         return false;
@@ -2830,8 +2872,16 @@ bool FfmpegVideoDecoder::OpenDolbyVisionEnhancementDecoder(AVFormatContext* form
         }
     }
 
-    const int openError = avcodec_open2(context, codec, nullptr);
+    const bool elHardware = enhancementHwDevice != nullptr;
+    int openError = avcodec_open2(context, codec, nullptr);
     av_buffer_unref(&enhancementHwDevice);
+    if (openError < 0 && elHardware) {
+        avcodec_free_context(&context);
+        context = AllocateVideoCodecContext(codec, codecpar);
+        if (!context) return false;
+        context->pkt_timebase = enhancementStream->time_base;
+        openError = avcodec_open2(context, codec, nullptr);
+    }
     if (openError < 0) {
         LogThread(LogLevel::Warning,
                   L"decoder",
@@ -2843,7 +2893,7 @@ bool FfmpegVideoDecoder::OpenDolbyVisionEnhancementDecoder(AVFormatContext* form
     codecCtx = context;
     timeBase = enhancementStream->time_base;
     dolbyVisionEnhancementActive_ = true;
-    dolbyVisionEnhancementStreamIndex_ = enhancementStream->index;
+    dolbyVisionEnhancementStreamIndex_ = splitLayer ? -1 : enhancementStream->index;
     dolbyVisionEnhancementProfile_ = dovi->dv_profile;
     dolbyVisionEnhancementLevel_ = dovi->dv_level;
     dolbyVisionEnhancementCompatId_ = dovi->dv_bl_signal_compatibility_id;
@@ -3224,7 +3274,10 @@ AVCodecContext* FfmpegVideoDecoder::AllocateVideoCodecContext(const AVCodec* cod
         avcodec_free_context(&context);
         return nullptr;
     }
-    context->thread_count = 0;
+    // Keep the decoder reorder tails inside the bounded EL pairing queue.
+    // Automatic frame threading can release 15+ frames at EOF on a many-core
+    // machine, evicting the first pictures before the BL drain reaches them.
+    context->thread_count = enableDolbyVisionEnhancementDecode_ ? 4 : 0;
     context->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     return context;
 }
@@ -3466,8 +3519,8 @@ bool FfmpegVideoDecoder::ReceiveDolbyVisionEnhancementFrames(AVCodecContext* cod
         const auto pts = FramePts(frame, timeBase);
         auto metadata = ExtractEnhancementDolbyVisionMetadata(frame);
         if (metadata && metadata->valid) {
-            latestDolbyVisionEnhancementMetadata_ = metadata;
-            latestDolbyVisionEnhancementMetadataPts_ = pts;
+
+
             const bool metadataChanged =
                 !dolbyVisionEnhancementDynamicMetadataLogged_ ||
                 metadata->dynamicMetadataFingerprint != dolbyVisionEnhancementLastDynamicMetadataFingerprint_;
@@ -3479,7 +3532,7 @@ bool FfmpegVideoDecoder::ReceiveDolbyVisionEnhancementFrames(AVCodecContext* cod
                 dolbyVisionEnhancementDynamicMetadataLogged_ = true;
                 dolbyVisionEnhancementLastDynamicMetadataFingerprint_ = metadata->dynamicMetadataFingerprint;
             }
-        } else if (!dolbyVisionEnhancementDynamicMetadataLogged_) {
+        } else if (!interleavedDolbyVision_ && !dolbyVisionEnhancementDynamicMetadataLogged_) {
             LogThread(LogLevel::Warning,
                       L"decoder",
                       L"dolby_vision_dynamic_metadata path=enhancement_layer frame_side_data=missing");
@@ -3534,6 +3587,8 @@ bool FfmpegVideoDecoder::ReceiveDolbyVisionEnhancementFrames(AVCodecContext* cod
                 // Drop the newest EL frame only until the first BL frame is
                 // available. Once a BL is pending, the queue slides toward its
                 // exact PTS and each new EL frame is matched immediately.
+                av_frame_unref(frame);
+                continue;
             } else if (!FitsWithinBudget(queuedBytes, incomingBytes, kMaxDolbyVisionEnhancementQueuedBytes)) {
                 if (!dolbyVisionEnhancementFailureLogged_) {
                     dolbyVisionEnhancementFailureLogged_ = true;
@@ -3547,13 +3602,14 @@ bool FfmpegVideoDecoder::ReceiveDolbyVisionEnhancementFrames(AVCodecContext* cod
             }
             DolbyVisionEnhancementFrame queued;
             queued.pts = pts;
+            queued.pairPtsUs = LayerPresentationTimeUs(frame, timeBase);
             queued.yuv = std::move(enhancementYuv);
-                queued.gpuFrame = std::move(gpuEnhancement);
-                queued.dovi = (metadata && metadata->valid) ? metadata : latestDolbyVisionEnhancementMetadata_;
-                queued.details = DoviFrameSummary(queued.dovi.get());
-                dolbyVisionEnhancementFrames_.push_back(std::move(queued));
-                TryPublishPendingDolbyVisionBaseFrame();
-                if (!dolbyVisionEnhancementFirstPackedLogged_) {
+            queued.gpuFrame = std::move(gpuEnhancement);
+            queued.dovi = metadata;
+            queued.details = DoviFrameSummary(queued.dovi.get());
+            dolbyVisionEnhancementFrames_.push_back(std::move(queued));
+            TryPublishPendingDolbyVisionBaseFrame();
+            if (!dolbyVisionEnhancementFirstPackedLogged_) {
                 dolbyVisionEnhancementFirstPackedLogged_ = true;
                 const auto packMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - packStart).count();
@@ -3911,21 +3967,26 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
         return;
     }
 
-    auto absDelta = [](const std::chrono::milliseconds lhs, const std::chrono::milliseconds rhs) {
-        return lhs >= rhs ? lhs - rhs : rhs - lhs;
+    if (frame.pairPtsUs == AV_NOPTS_VALUE) return;
+    const auto distance = [&](const DolbyVisionEnhancementFrame& candidate) -> uint64_t {
+        if (candidate.pairPtsUs == AV_NOPTS_VALUE) return UINT64_MAX;
+        const auto a = static_cast<uint64_t>(candidate.pairPtsUs);
+        const auto b = static_cast<uint64_t>(frame.pairPtsUs);
+        return candidate.pairPtsUs >= frame.pairPtsUs ? a - b : b - a;
     };
-
     std::size_t bestIndex = 0;
-    auto bestDelta = absDelta(dolbyVisionEnhancementFrames_.front().pts, pts);
+    auto bestDelta = distance(dolbyVisionEnhancementFrames_.front());
     for (std::size_t index = 1; index < dolbyVisionEnhancementFrames_.size(); ++index) {
-        const auto delta = absDelta(dolbyVisionEnhancementFrames_[index].pts, pts);
+        const auto delta = distance(dolbyVisionEnhancementFrames_[index]);
         if (delta < bestDelta) {
             bestDelta = delta;
             bestIndex = index;
         }
     }
-
-    if (bestDelta > kDolbyVisionEnhancementPairDelta) {
+    const auto tolerance = videoFrameRateNumerator_ && videoFrameRateDenominator_
+        ? std::min<uint64_t>(8000, 250000ULL * videoFrameRateDenominator_ / videoFrameRateNumerator_)
+        : 8000ULL;
+    if (bestDelta > tolerance) {
         while (!dolbyVisionEnhancementFrames_.empty() &&
                dolbyVisionEnhancementFrames_.front().pts + kDolbyVisionEnhancementMatchDelta < pts) {
             dolbyVisionEnhancementFrames_.pop_front();
@@ -3939,7 +4000,7 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
                       L"decoder",
                       L"dolby_vision_el_overlay wait_for_match bl_pts_ms=" + std::to_wstring(pts.count()) +
                           L" el_front_pts_ms=" + std::to_wstring(frontPts.count()) +
-                          L" best_delta_ms=" + std::to_wstring(bestDelta.count()));
+                          L" best_delta_ms=" + std::to_wstring(bestDelta / 1000));
         }
         return;
     }
@@ -3950,6 +4011,8 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
     DolbyVisionEnhancementFrame matched = std::move(dolbyVisionEnhancementFrames_.front());
     dolbyVisionEnhancementFrames_.pop_front();
 
+    frame.enhancementMatched = true;
+    frame.layerDeltaUs = matched.pairPtsUs - frame.pairPtsUs;
     frame.enhancementYuv = std::move(matched.yuv);
     if (matched.gpuFrame.HasD3D12Texture()) {
         frame.enhancementFrame =
@@ -3960,9 +4023,12 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
         : frame.dovi;
     frame.enhancementMetadataDetails = std::move(matched.details);
     const bool enhancementMetadataValid = frame.enhancementDovi && frame.enhancementDovi->valid;
-    const bool enhancementNlq = enhancementMetadataValid &&
-        !frame.enhancementDovi->residualDisabled &&
-        frame.enhancementDovi->nlqMethod == DoviNlqMethod::LinearDeadzone;
+    const bool enhancementNlq = enhancementMetadataValid && frame.enhancementDovi->HasFelResidual();
+    if (!enhancementNlq) {
+        // MEL matching still carries the EL's RPU, without uploading a residual texture.
+        frame.enhancementFrame.reset();
+        frame.enhancementYuv = {};
+    }
     if (frame.dynamicMetadataPath.empty()) {
         frame.dynamicMetadataPath = enhancementNlq
                                         ? L"dolby_vision_p7_fel_nlq_merge"
@@ -3979,6 +4045,7 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
         frame.dynamicMetadataDetails += L"el=" + frame.enhancementMetadataDetails;
     }
 
+    if (!enhancementNlq) return;
     LogDolbyVisionCpuReferenceSample(frame);
 
     if (!dolbyVisionEnhancementOverlayLogged_) {
@@ -3993,7 +4060,7 @@ void FfmpegVideoDecoder::AttachDolbyVisionEnhancementFrame(NativeVideoFrame& fra
                       L" bl_pts_ms=" +
                       std::to_wstring(pts.count()) +
                       L" el_pts_ms=" + std::to_wstring(matched.pts.count()) +
-                      L" delta_ms=" + std::to_wstring(bestDelta.count()) +
+                      L" delta_ms=" + std::to_wstring(bestDelta / 1000) +
                       L" surface=" +
                       std::wstring(frame.HasEnhancementD3D12Texture()
                                        ? L"d3d12va"
@@ -4032,7 +4099,22 @@ bool FfmpegVideoDecoder::PublishPreparedDolbyVisionFrame(NativeVideoFrame&& fram
     return published;
 }
 
-void FfmpegVideoDecoder::TryPublishPendingDolbyVisionBaseFrame() {
+bool FfmpegVideoDecoder::PairAndPublishDolbyVisionFrame(NativeVideoFrame&& frame) {
+    // Reordered EL output may lag by a packet. Hold one BL only. Always
+    // publish that older frame first, even if the corresponding EL was lost.
+    TryPublishPendingDolbyVisionBaseFrame(true);
+    frame.interleavedDolbyVision = interleavedDolbyVision_;
+    if (enableDolbyVisionEnhancementDecode_ && dolbyVisionEnhancementActive_) {
+        AttachDolbyVisionEnhancementFrame(frame, frame.pts);
+        if (!frame.enhancementMatched) {
+            pendingDolbyVisionBaseFrame_ = std::move(frame);
+            return true;
+        }
+    }
+    return PublishPreparedDolbyVisionFrame(std::move(frame));
+}
+
+void FfmpegVideoDecoder::TryPublishPendingDolbyVisionBaseFrame(const bool force) {
     if (!pendingDolbyVisionBaseFrame_.has_value()) {
         return;
     }
@@ -4043,16 +4125,9 @@ void FfmpegVideoDecoder::TryPublishPendingDolbyVisionBaseFrame() {
 
     AttachDolbyVisionEnhancementFrame(*pendingDolbyVisionBaseFrame_,
                                       pendingDolbyVisionBaseFrame_->pts);
-    if (!pendingDolbyVisionBaseFrame_->HasEnhancementSurface()) {
-        // If the EL has already advanced beyond this BL PTS, that exact pair
-        // cannot arrive later. Release the retained BL so the next decoded BL
-        // can become the new synchronization candidate.
-        if (!dolbyVisionEnhancementFrames_.empty() &&
-            dolbyVisionEnhancementFrames_.front().pts >
-                pendingDolbyVisionBaseFrame_->pts + kDolbyVisionEnhancementMatchDelta) {
-            pendingDolbyVisionBaseFrame_.reset();
-        }
-        return;
+    if (!pendingDolbyVisionBaseFrame_->enhancementMatched) {
+        if (!force) return;
+        pendingDolbyVisionBaseFrame_->dynamicMetadataPath += L"+base_fallback_no_el";
     }
 
     NativeVideoFrame ready = std::move(*pendingDolbyVisionBaseFrame_);
@@ -4209,22 +4284,8 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
                               std::to_wstring(textureFrame.sourceUvRect.bottom) +
                               L" dxgi=" + DxgiFormatName(textureFrame.d3dFormat));
             }
-            const bool enhancementPath =
-                enableDolbyVisionEnhancementDecode_ && dolbyVisionEnhancementActive_;
-            AttachDolbyVisionEnhancementFrame(textureFrame, pts);
-            if (enhancementPath && !textureFrame.HasEnhancementSurface()) {
-                ++dolbyVisionEnhancementStartupMisses_;
-                if (!pendingDolbyVisionBaseFrame_.has_value()) {
-                    pendingDolbyVisionBaseFrame_ = std::move(textureFrame);
-                }
-                return true;
-            }
-            if (enhancementPath) {
-                dolbyVisionEnhancementStartupMisses_ = 0;
-                dolbyVisionEnhancementStartupFallbackLogged_ = false;
-                dolbyVisionEnhancementBaseOnlyDropLogged_ = false;
-            }
-            return PublishPreparedDolbyVisionFrame(std::move(textureFrame));
+            textureFrame.pairPtsUs = LayerPresentationTimeUs(frame, timeBase);
+            return PairAndPublishDolbyVisionFrame(std::move(textureFrame));
         }
 
         if (!softwareFrame) {
@@ -4331,39 +4392,8 @@ bool FfmpegVideoDecoder::PublishFrame(AVFrame* frame, AVFrame* softwareFrame, Sw
             queued.serial = ++serial;
             queued.timelineSerial = frameTimelineSerial;
             RefreshFrameSubtitles(queued);
-            AttachDolbyVisionEnhancementFrame(queued, pts);
-            if (enhancementOverlayPath && !queued.HasEnhancementSurface()) {
-                bool hasRenderedFrame = false;
-                {
-                    std::scoped_lock lock(mutex_);
-                    hasRenderedFrame = stats_.rendered > 0 || LatestFrameLocked().HasContent();
-                }
-                ++dolbyVisionEnhancementStartupMisses_;
-                const bool retainedBase = !pendingDolbyVisionBaseFrame_.has_value();
-                if (retainedBase) {
-                    pendingDolbyVisionBaseFrame_ = std::move(queued);
-                }
-                if (!hasRenderedFrame && dolbyVisionEnhancementStartupMisses_ == 1) {
-                    LogThread(LogLevel::Debug,
-                              L"decoder",
-                              L"dolby_vision_el_overlay startup_wait_for_match bl_pts_ms=" +
-                                  std::to_wstring(pts.count()) +
-                                  L" retained=" + (retainedBase ? L"true" : L"false"));
-                } else if (hasRenderedFrame && !dolbyVisionEnhancementBaseOnlyDropLogged_) {
-                    dolbyVisionEnhancementBaseOnlyDropLogged_ = true;
-                    LogThread(LogLevel::Debug,
-                              L"decoder",
-                              L"dolby_vision_el_overlay hold_base_for_match bl_pts_ms=" +
-                                  std::to_wstring(pts.count()) +
-                                  L" retained=" + (retainedBase ? L"true" : L"false"));
-                }
-                return true;
-            } else if (enhancementOverlayPath) {
-                dolbyVisionEnhancementStartupMisses_ = 0;
-                dolbyVisionEnhancementStartupFallbackLogged_ = false;
-                dolbyVisionEnhancementBaseOnlyDropLogged_ = false;
-            }
-            return PublishPreparedDolbyVisionFrame(std::move(queued));
+            queued.pairPtsUs = LayerPresentationTimeUs(frame, timeBase);
+            return PairAndPublishDolbyVisionFrame(std::move(queued));
         }
     }
 
@@ -4670,8 +4700,8 @@ bool FfmpegVideoDecoder::ApplyPendingSeek(AVFormatContext* formatCtx,
     dolbyVisionEnhancementStartupMisses_ = 0;
     dolbyVisionEnhancementLastDynamicMetadataFingerprint_ = 0;
     dolbyVisionEnhancementFramesDecoded_ = 0;
-    latestDolbyVisionEnhancementMetadata_.reset();
-    latestDolbyVisionEnhancementMetadataPts_ = std::chrono::milliseconds{0};
+
+
     dolbyVisionEnhancementFrames_.clear();
     pendingDolbyVisionBaseFrame_.reset();
     if (externalSubtitlesActive_) {
@@ -5555,7 +5585,7 @@ bool FfmpegVideoDecoder::SeekPrerollReadyLocked() const {
     const bool softwareFrame = frameQueue_.front().HasYuv() || frameQueue_.front().HasPixels();
     const bool enhancementOverlayFrame =
         enableDolbyVisionEnhancementDecode_ && dolbyVisionEnhancementActive_ &&
-        frameQueue_.front().HasEnhancementSurface();
+        frameQueue_.front().enhancementMatched;
     const auto maxQueueDepth = MaxQueueDepthForFrame(frameQueue_.front());
     const auto effectiveMaxQueueDepth = maxQueueDepth > 1 ? maxQueueDepth - 1 : maxQueueDepth;
     const auto minQueuedFrames = enhancementOverlayFrame

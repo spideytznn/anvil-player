@@ -608,6 +608,17 @@ MediaProbeResult ProbeWithAvformat(const std::filesystem::path& path,
 
         if (parameters->codec_type == AVMEDIA_TYPE_VIDEO) {
             result.descriptor.hasVideo = true;
+            if (const auto* config = DolbyVisionConfiguration(parameters)) {
+                auto& media = result.descriptor;
+                if (config->bl_present_flag || !media.dolbyVisionProfile) {
+                    media.dolbyVisionProfile = config->dv_profile;
+                    media.dolbyVisionCompatId = config->dv_bl_signal_compatibility_id;
+                }
+                media.dolbyVisionRpuSignaled |= config->rpu_present_flag != 0;
+                media.dolbyVisionSeparateEl |= config->el_present_flag && !config->bl_present_flag;
+                media.dolbyVisionInterleaved |= config->dv_profile == 7 &&
+                    config->bl_present_flag && config->el_present_flag;
+            }
             if (const auto dovi = DolbyVisionProfile(parameters); !dovi.empty()) {
                 result.descriptor.dolbyVisionDetected = true;
                 result.descriptor.hdrFormat = dovi;

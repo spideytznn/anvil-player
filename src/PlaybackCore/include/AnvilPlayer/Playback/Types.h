@@ -144,6 +144,11 @@ struct MediaDescriptor {
     bool hasVideo = false;
     bool hasAudio = false;
     bool dolbyVisionDetected = false;
+    int dolbyVisionProfile = 0;
+    int dolbyVisionCompatId = 0;
+    bool dolbyVisionInterleaved = false;
+    bool dolbyVisionSeparateEl = false;
+    bool dolbyVisionRpuSignaled = false;
     std::vector<MediaStreamSummary> streams;
 };
 
