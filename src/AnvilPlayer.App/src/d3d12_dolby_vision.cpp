@@ -146,6 +146,26 @@ DoviDisplayTrim SelectDoviDisplayTrim(const DolbyVisionFrameMetadata* metadata,
     return trim;
 }
 
+namespace {
+void FillActiveArea(DoviShaderConstantsPair& dc, std::size_t endpoint,
+                    const NativeVideoFrame& frame, const DolbyVisionFrameMetadata& dovi,
+                    VideoTextureUvRect rect = {}) noexcept {
+    dc.trimC[endpoint][2] = 0.0f;
+    dc.trimC[endpoint][3] = 0.0f;
+    dc.trimD[endpoint][0] = 1.0f;
+    dc.trimD[endpoint][1] = 1.0f;
+    if (!dovi.dmLevel5Present ||
+        dovi.dmLevel5LeftOffset + dovi.dmLevel5RightOffset >= frame.width ||
+        dovi.dmLevel5TopOffset + dovi.dmLevel5BottomOffset >= frame.height) return;
+
+    const float dx = (rect.right - rect.left) / frame.width;
+    const float dy = (rect.bottom - rect.top) / frame.height;
+    dc.trimC[endpoint][2] = rect.left + dx * dovi.dmLevel5LeftOffset;
+    dc.trimC[endpoint][3] = rect.top + dy * dovi.dmLevel5TopOffset;
+    dc.trimD[endpoint][0] = rect.right - dx * dovi.dmLevel5RightOffset;
+    dc.trimD[endpoint][1] = rect.bottom - dy * dovi.dmLevel5BottomOffset;
+}
+
 void FillDoviTrimConstants(DoviShaderConstantsPair& dc, const std::size_t endpoint,
                            const NativeVideoFrame& frame, const float targetPeakNits) noexcept {
     if (endpoint >= 2) return;
@@ -162,6 +182,24 @@ void FillDoviTrimConstants(DoviShaderConstantsPair& dc, const std::size_t endpoi
     dc.trimB[endpoint][3] = trim.midOffset;
     dc.trimC[endpoint][0] = trim.midContrast;
     dc.trimC[endpoint][1] = trim.clip;
+}
+
+}  // namespace
+
+void FillDoviRgbConstants(DoviShaderConstantsPair& dc, std::size_t endpoint,
+                          const NativeVideoFrame& frame, float targetPeakNits,
+                          bool applyTrims, VideoTextureUvRect videoRect) noexcept {
+    if (endpoint >= 2) return;
+    dc.signalMeta[endpoint][0] = 0.0f;
+    dc.trimA[endpoint][0] = 0.0f;
+    const auto* source = frame.enhancementDovi && frame.enhancementDovi->valid
+        ? frame.enhancementDovi.get() : frame.dovi.get();
+    if (!source || !source->valid) return;
+    if (applyTrims) FillDoviTrimConstants(dc, endpoint, frame, targetPeakNits);
+    // P7 composition already owns its letterbox. Keep its processed RGB intact.
+    if (source->profile != 5 && source->profile != 8) return;
+    dc.signalMeta[endpoint][0] = 1.0f;
+    FillActiveArea(dc, endpoint, frame, *source, videoRect);
 }
 
 void FillDoviShaderConstants(DoviShaderConstantsPair& dc,
@@ -258,20 +296,7 @@ void FillDoviShaderConstants(DoviShaderConstantsPair& dc,
     dc.signalMeta[endpoint][3] = TextureSampleScale(dovi.blBitDepth);
 
     FillDoviTrimConstants(dc, endpoint, frame, targetPeakNits);
-    dc.trimC[endpoint][2] = 0.0f;
-    dc.trimC[endpoint][3] = 0.0f;
-    dc.trimD[endpoint][0] = 1.0f;
-    dc.trimD[endpoint][1] = 1.0f;
-    if (dovi.dmLevel5Present && frame.width > 0 && frame.height > 0) {
-        dc.trimC[endpoint][2] = std::clamp(
-            static_cast<float>(dovi.dmLevel5LeftOffset) / frame.width, 0.0f, 1.0f);
-        dc.trimC[endpoint][3] = std::clamp(
-            static_cast<float>(dovi.dmLevel5TopOffset) / frame.height, 0.0f, 1.0f);
-        dc.trimD[endpoint][0] = std::clamp(
-            1.0f - static_cast<float>(dovi.dmLevel5RightOffset) / frame.width, 0.0f, 1.0f);
-        dc.trimD[endpoint][1] = std::clamp(
-            1.0f - static_cast<float>(dovi.dmLevel5BottomOffset) / frame.height, 0.0f, 1.0f);
-    }
+    FillActiveArea(dc, endpoint, frame, dovi);
     dc.trimD[endpoint][2] = dovi.sourceMaxNits > 0.0f ? dovi.sourceMaxNits : 1000.0f;
     dc.trimD[endpoint][3] = dovi.blVideoFullRange ? 1.0f : 0.0f;
 }
@@ -296,6 +321,10 @@ cbuffer DoviConstants : register(b1) {
     float4 doviTrimC[2];
     float4 doviTrimD[2];
 };
+bool dovi_outside_active_area(uint f, float2 uv) {
+    return doviSignalMeta[f].x>0.5 &&
+           (any(uv<doviTrimC[f].zw) || any(uv>doviTrimD[f].xy));
+}
 float dovi_pivot(int f, int c, int i) {
     if (i >= 9) return 1.0;
     return doviPivots[f][c][i / 3][i % 3];

@@ -920,9 +920,9 @@ std::wstring MainWindow::BuildWebUiStateJson(const bool force) const {
     const bool windowsHdrEnabled = WindowHdrEnabled();
     const bool hdrAvailable = windowsHdrEnabled && MediaHasHdrSignal(snapshot.media);
     const bool dolbyVisionMedia = MediaIsDolbyVision(snapshot.media);
-    const bool cmv4Available = !settings.video.dolbyVisionSystemPipelineExperimental &&
-                               dolbyVisionMedia && !systemDolbyVisionPlayer_.IsActive();
-    const bool cmv4Enabled = cmv4Available && settings.video.dolbyVisionCmv4Approx;
+    const bool cmv4Available = dolbyVisionMedia && !systemDolbyVisionPlayer_.IsActive() &&
+                               !settings.video.autoDisplayFormat;
+    const bool cmv4Enabled = Cmv4ApproxActiveForPlayback(snapshot, settings.video);
     const bool hdrToneCurveAvailable = HdrToneCurveAvailable(settings);
     const bool hasVideo = snapshot.media.has_value() && snapshot.media->hasVideo;
     const bool hasAudio = snapshot.media.has_value() && snapshot.media->hasAudio;
@@ -3725,7 +3725,7 @@ bool MainWindow::CurrentMediaIsHdr10Plus() const {
 
 bool MainWindow::CurrentMediaHasCmv4Control() const {
     const auto settings = controller_.Settings();
-    return !settings.video.dolbyVisionSystemPipelineExperimental &&
+    return !settings.video.autoDisplayFormat &&
            MediaIsDolbyVision(controller_.Snapshot().media) &&
            !systemDolbyVisionPlayer_.IsActive();
 }
@@ -3749,7 +3749,6 @@ bool MainWindow::HdrToneCurveAvailable(const anvil::playback::PlayerSettings& se
 bool MainWindow::Cmv4ApproxActiveForPlayback(const PlaybackSessionSnapshot& snapshot,
                                              const anvil::playback::VideoSettings& settings) const {
     return MediaIsDolbyVision(snapshot.media) &&
-           !settings.dolbyVisionSystemPipelineExperimental &&
            !systemDolbyVisionPlayer_.IsActive() &&
            WantsCmv4Approx(settings);
 }
@@ -3889,8 +3888,7 @@ void MainWindow::ApplyDefaultHdrControlsForCurrentMedia() {
     const bool hdrControlVisible = windowsHdrEnabled && hdrSignalPresent;
     const bool defaultHdrOutput = hdrControlVisible &&
                                   (settings.video.displayMetadataPassthrough || hdrSignalPresent);
-    const bool defaultEnhanced = MediaIsDolbyVision(snapshot.media) &&
-                                 !settings.video.dolbyVisionSystemPipelineExperimental;
+    const bool defaultEnhanced = DefaultNativeDoviTrims(settings.video, MediaIsDolbyVision(snapshot.media));
     bool changed = false;
 
     if (settings.video.dolbyVisionHdrOutput != defaultHdrOutput) {
@@ -3912,7 +3910,7 @@ void MainWindow::ApplyDefaultHdrControlsForCurrentMedia() {
     LogApp(LogLevel::Info,
            L"media hdr controls hdr=" +
                std::wstring(hdrControlVisible ? (settings.video.dolbyVisionHdrOutput ? L"on" : L"off") : L"hidden") +
-               L" enhanced=" +
+               L" native_enhanced=" +
                std::wstring(MediaIsDolbyVision(snapshot.media) ? (settings.video.dolbyVisionCmv4Approx ? L"on" : L"off") : L"hidden") +
                L" curve=" +
                std::wstring(HdrToneCurveAvailable(settings) ? L"visible" : L"hidden") +
@@ -4034,9 +4032,6 @@ void MainWindow::SetAutomaticDisplayFormat(const bool enabled) {
         if (enabled) {
             ApplyAutomaticDisplayFormatForCurrentMedia();
         }
-        // Auto mode selects the system Dolby pipeline and disables CMv4.
-        // Recompute both defaults when leaving auto mode as well, otherwise
-        // the restored native pipeline inherits CMv4=off from auto mode.
         ApplyDefaultHdrControlsForCurrentMedia();
     }
     if (!enabled && systemPipelineWasEnabled &&

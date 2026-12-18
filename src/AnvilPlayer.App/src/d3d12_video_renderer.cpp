@@ -2007,9 +2007,7 @@ float dovi_chroma_site_luma(float2 uv) {
 }
 float4 main(float4 position : SV_POSITION, float2 uv : TEXCOORD0) : SV_Target {
     float2 displayUv=saturate(uv);
-    if (doviSignalMeta[0].x>0.5 &&
-        (displayUv.x<doviTrimC[0].z || displayUv.y<doviTrimC[0].w ||
-         displayUv.x>doviTrimD[0].x || displayUv.y>doviTrimD[0].y)) return float4(0,0,0,1);
+    if (dovi_outside_active_area(0,displayUv)) return float4(0,0,0,1);
     float2 sampleUv = lerp(sourceRect.xy, sourceRect.zw, displayUv);
     float y=sourceY.Sample(linearClamp,float3(sampleUv,0.0));
     uint chromaW,chromaH,chromaLayers,chromaLevels;
@@ -2292,9 +2290,7 @@ float3 apply_hdr_display_mapping(float3 sourceNits) {
 )") + std::string(D3D12DolbyVisionHlsl()) + R"(
 float4 main(float4 position : SV_POSITION,float2 uv : TEXCOORD0) : SV_Target {
     float2 displayUv=saturate(uv);
-    if(doviSignalMeta[0].x>0.5 &&
-       (displayUv.x<doviTrimC[0].z || displayUv.y<doviTrimC[0].w ||
-        displayUv.x>doviTrimD[0].x || displayUv.y>doviTrimD[0].y))
+    if (dovi_outside_active_area(0,displayUv))
         return float4(0,0,0,1);
     float3 encoded=source.Sample(linearClamp,lerp(sourceRect.xy,sourceRect.zw,displayUv)).rgb;
     if(modes.z==3) {
@@ -3104,14 +3100,15 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
         loggedHdrToneCurveFingerprint_ = hdrToneCurveFingerprint;
         Log(LogLevel::Info, L"HDR custom tone curve active pipeline=libplacebo_scrgb");
     }
-    // This bridge already owns the complete BL(+EL/FEL)+RPU composition. Its
-    // Profile 7 L5 offsets describe the active image inside the source (often
-    // an existing letterbox), so applying them again here would manufacture a
-    // second post-reshape mask. Decoder-side P5/P8 RGB10 frames take the
-    // separate RenderPixelFrame path, where synthetic L5 masks are handled.
+    const D3D12_VIEWPORT subtitleViewport = AspectFitVideoViewport(
+        frame.width, frame.height, width_, height_);
+    const VideoTextureUvRect videoRect{
+        subtitleViewport.TopLeftX / width_, subtitleViewport.TopLeftY / height_,
+        (subtitleViewport.TopLeftX + subtitleViewport.Width) / width_,
+        (subtitleViewport.TopLeftY + subtitleViewport.Height) / height_};
     DoviShaderConstantsPair doviConstants{};
-    if (videoSettings_.dolbyVisionCmv4Approx)
-        FillDoviTrimConstants(doviConstants, 0, frame, hdrOutput ? targetPeakNits : 100.0f);
+    FillDoviRgbConstants(doviConstants, 0, frame, hdrOutput ? targetPeakNits : 100.0f,
+                         videoSettings_.dolbyVisionCmv4Approx, videoRect);
     std::memcpy(doviConstantMappings_[backBufferIndex], &doviConstants,
                 sizeof(doviConstants));
     commandList_->SetGraphicsRootConstantBufferView(3,
@@ -3122,8 +3119,6 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
     commandList_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commandList_->DrawInstanced(3, 1, 0, 0);
     BindPresentedSubtitles(frame);
-    const D3D12_VIEWPORT subtitleViewport = AspectFitVideoViewport(
-        frame.width, frame.height, width_, height_);
     DrawOverlays(subtitleViewport, backBufferIndex);
 
     const std::array<D3D12_RESOURCE_BARRIER, 2> endBarriers{
@@ -3342,17 +3337,11 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
     // compositor. Populate b1 instead of leaving the bound buffer stale.
     DoviShaderConstantsPair doviConstants{};
     const auto* dovi = FrameDolbyVisionMetadata(frame);
-    const bool hasDoviCompositionMetadata = packedPq && dovi;
-    const bool applyDoviDisplayTrim = hasDoviCompositionMetadata &&
+    const bool applyDoviDisplayTrim = packedPq && dovi &&
         videoSettings_.dolbyVisionCmv4Approx;
-    if (hasDoviCompositionMetadata) {
-        FillDoviShaderConstants(doviConstants, 0, frame,
-                                hdrOutput ? constants.targetPeakNits : 100.0f);
-        if (!applyDoviDisplayTrim) {
-            // L5 active-area masking is part of Dolby Vision composition, not
-            // a CMv4 creative trim. Keep its bounds while disabling L2/L3/L8.
-            doviConstants.trimA[0][0] = 0.0f;
-        }
+    if (dovi) {
+        FillDoviRgbConstants(doviConstants, 0, frame, hdrOutput ? constants.targetPeakNits : 100.0f,
+                             applyDoviDisplayTrim);
         if (dovi->sceneRefreshFlag != 0 && dovi->dmLevel5Present &&
             (dovi->dmLevel5LeftOffset != 0 || dovi->dmLevel5RightOffset != 0 ||
              dovi->dmLevel5TopOffset != 0 || dovi->dmLevel5BottomOffset != 0)) {
@@ -4198,10 +4187,10 @@ void D3D12VideoRenderer::ProcessFrameGraphInput(const NativeVideoFrame& frame) {
         return;
     }
     DoviShaderConstantsPair bridgeTrims{};
-    if (libplaceboDolbyVisionInput && videoSettings_.dolbyVisionCmv4Approx) {
+    if (libplaceboDolbyVisionInput) {
         const float peak = interpolationHdrOutput ? interpolationTargetPeakNits : 100.0f;
-        FillDoviTrimConstants(bridgeTrims, 0, first, peak);
-        FillDoviTrimConstants(bridgeTrims, 1, frame, peak);
+        FillDoviRgbConstants(bridgeTrims, 0, first, peak, videoSettings_.dolbyVisionCmv4Approx);
+        FillDoviRgbConstants(bridgeTrims, 1, frame, peak, videoSettings_.dolbyVisionCmv4Approx);
     }
     // A pre-trim luminance reference would undo part of the creative trim.
     // In that case use the already mapped tensor and skip the extra render.

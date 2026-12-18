@@ -2122,16 +2122,13 @@ void MainWindow::SetDolbyVisionSystemPipelineExperimental(const bool enabled) {
     const auto snapshot = controller_.Snapshot();
     const bool mediaIsDolbyVision = snapshot.media.has_value() &&
                                     snapshot.media->dolbyVisionDetected;
-    const bool desiredEnhanced = !enabled && mediaIsDolbyVision;
     const bool forceHdrOutput = enabled && !settings.video.dolbyVisionHdrOutput;
     if (settings.video.dolbyVisionSystemPipelineExperimental == enabled &&
-        settings.video.dolbyVisionCmv4Approx == desiredEnhanced &&
         !forceHdrOutput) {
         return;
     }
 
     settings.video.dolbyVisionSystemPipelineExperimental = enabled;
-    settings.video.dolbyVisionCmv4Approx = desiredEnhanced;
     if (enabled) {
         settings.video.dolbyVisionHdrOutput = true;
         HideHdrToneCurveWindow();

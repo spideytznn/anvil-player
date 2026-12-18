@@ -65,12 +65,22 @@ struct DoviDisplayTrim {
     float clip = 0.0f;
 };
 
+// A request for MediaEngine can fall back to the native renderer. Keep
+// native defaults ready even while Windows is attempting to take over.
+inline bool DefaultNativeDoviTrims(const anvil::playback::VideoSettings& settings,
+                                   bool dolbyVisionMedia) noexcept {
+    return dolbyVisionMedia && settings.dolbyVision != anvil::playback::DolbyVisionMode::Off;
+}
+
 DoviDisplayTrim SelectDoviDisplayTrim(
     const anvil::playback::DolbyVisionFrameMetadata* metadata,
     float targetPeakNits) noexcept;
 
-void FillDoviTrimConstants(DoviShaderConstantsPair& constants, std::size_t endpoint,
-                           const NativeVideoFrame& frame, float targetPeakNits) noexcept;
+// RGB endpoints have already been reshaped. L5 still applies independently
+// of creative trims. The scRGB bridge includes the aspect-fit bars in its UVs.
+void FillDoviRgbConstants(DoviShaderConstantsPair& constants, std::size_t endpoint,
+                          const NativeVideoFrame& frame, float targetPeakNits,
+                          bool applyTrims, VideoTextureUvRect videoRect = {}) noexcept;
 
 void FillDoviShaderConstants(DoviShaderConstantsPair& constants,
                              std::size_t endpoint,

@@ -354,6 +354,51 @@ void TestDoviDisplayTrimTargets() {
     assert(SelectDoviDisplayTrim(meta.get(), 100).source == DoviDisplayTrimSource::Level2);
 }
 
+anvil::app::DoviShaderConstantsPair TestDoviNativeFallback() {
+    using namespace anvil::app;
+    using namespace anvil::playback;
+    VideoSettings settings;
+    settings.autoDisplayFormat = true;
+    settings.dolbyVisionSystemPipelineExperimental = true;
+    assert(DefaultNativeDoviTrims(settings, true));
+    assert(!DefaultNativeDoviTrims(settings, false));
+    NativeVideoFrame frame;
+    frame.width = 3840;
+    frame.height = 2160;
+    auto meta = std::make_shared<DolbyVisionFrameMetadata>();
+    frame.dovi = meta;
+    meta->valid = meta->dmLevel3Present = meta->dmLevel5Present = meta->dmLevel8Present = true;
+    meta->dmLevel8Count = 1;
+    meta->level8[0].target = 1;
+    meta->dmLevel3MinPqOffset = meta->dmLevel3MaxPqOffset = 2048;
+    meta->dmLevel3AvgPqOffset = 1195;
+    meta->profile = 5;
+    meta->dmLevel5TopOffset = meta->dmLevel5BottomOffset = 280;
+    DoviShaderConstantsPair dc{};
+    FillDoviRgbConstants(dc, 0, frame, 604, DefaultNativeDoviTrims(settings, true),
+                         {0.0f, 0.1f, 1.0f, 0.9f});
+    assert(std::abs(dc.trimC[0][3] - (0.1f + 0.8f * 280 / 2160)) < 0.00001f);
+    assert(dc.trimA[0][0] == 1 && dc.trimB[0][3] < 0);
+    meta->profile = 8;
+    meta->dmLevel3AvgPqOffset = 2910;
+    meta->dmLevel5TopOffset = meta->dmLevel5BottomOffset = 0;
+    meta->dmLevel5LeftOffset = meta->dmLevel5RightOffset = 280;
+    FillDoviRgbConstants(dc, 1, frame, 604, DefaultNativeDoviTrims(settings, true));
+    assert(dc.trimA[1][0] == 1 && dc.trimB[1][3] > 0);
+    auto probe = dc;
+    meta->level8[0].slope = 3072;
+    FillDoviRgbConstants(probe, 0, frame, 604, true);
+    assert(probe.trimA[0][1] > 1 && probe.trimC[0][3] == 0);
+    FillDoviRgbConstants(probe, 0, frame, 604, false);
+    assert(probe.trimA[0][0] == 0 && probe.trimC[0][2] > 0);
+    meta->profile = 7;
+    FillDoviRgbConstants(probe, 0, frame, 604, true);
+    assert(probe.signalMeta[0][0] == 0);
+    settings.dolbyVision = DolbyVisionMode::Off;
+    assert(!DefaultNativeDoviTrims(settings, true));
+    return dc;
+}
+
 void TestYuvShaderConversion() {
     // WARP makes the shader regression deterministic on machines without a
     // discrete GPU. Use the exact shader source used by graphics and compute.
@@ -399,6 +444,13 @@ void main() {
     float3 compressed = dovi_gamut(test,weights,100);
     results[10] = float4(dot(compressed-test,weights),
                          any(compressed<0) ? 1 : 0,any(compressed>100) ? 1 : 0,1);
+    float3 gray = float3(100,100,100);
+    results[11] = float4(dovi_apply_display_trim(0,gray,604).r < 99 ? 1 : 0,
+                         dovi_apply_display_trim(1,gray,604).r > 101 ? 1 : 0,
+                         dovi_outside_active_area(0,float2(0.5,0.15)) ? 1 : 0,1);
+    results[12] = float4(dovi_outside_active_area(1,float2(0.04,0.5)) ? 1 : 0,
+                         dovi_outside_active_area(1,float2(0.5,0.15)) ? 0 : 1,
+                         dovi_outside_active_area(0,float2(0.04,0.5)) ? 0 : 1,1);
 })";
     ComPtr<ID3DBlob> compiled;
     check(D3DCompile(shader.data(), shader.size(), nullptr, nullptr, nullptr, "main",
@@ -407,7 +459,16 @@ void main() {
     check(device->CreateComputeShader(compiled->GetBufferPointer(), compiled->GetBufferSize(),
                                       nullptr, &compute));
     context->CSSetShader(compute.Get(), nullptr, 0);
-    constexpr float expected[]{0, 1, 0, 1, 0.5f, 1, 1, 0.5f, 1, 50, 0};
+    const auto endpoints = TestDoviNativeFallback();
+    D3D11_BUFFER_DESC constants{};
+    constants.ByteWidth = sizeof(endpoints);
+    constants.Usage = D3D11_USAGE_IMMUTABLE;
+    constants.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+    D3D11_SUBRESOURCE_DATA initial{&endpoints, 0, 0};
+    ComPtr<ID3D11Buffer> trims;
+    check(device->CreateBuffer(&constants, &initial, &trims));
+    context->CSSetConstantBuffers(1, 1, trims.GetAddressOf());
+    constexpr float expected[]{0, 1, 0, 1, 0.5f, 1, 1, 0.5f, 1, 50, 0, 1, 1};
     D3D11_BUFFER_DESC buffer{};
     buffer.ByteWidth = sizeof(expected) * 4;
     buffer.BindFlags = D3D11_BIND_UNORDERED_ACCESS;

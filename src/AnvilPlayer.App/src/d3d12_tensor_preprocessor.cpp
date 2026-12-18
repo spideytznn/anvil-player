@@ -533,8 +533,7 @@ float chroma_site_y(Texture2DArray<float> tex,float2 uv) {
     return saturate(sum);
 }
 float3 load_first(float2 uv,float2 displayUv) {
-    if(doviSignalMeta[0].x>0.5 && (displayUv.x<doviTrimC[0].z || displayUv.y<doviTrimC[0].w ||
-       displayUv.x>doviTrimD[0].x || displayUv.y>doviTrimD[0].y)) return 0.0;
+    if (dovi_outside_active_area(0,displayUv)) return 0.0;
     float y=firstY.SampleLevel(linearClamp,float3(uv,0),0);
     float2 chroma=firstUv.SampleLevel(linearClamp,float3(left_chroma_uv(firstUv,uv),0),0);
     if(doviSignalMeta[0].x>1.5) {
@@ -560,8 +559,7 @@ float3 load_first(float2 uv,float2 displayUv) {
         canonical(yuv_to_rgb(y,chroma,firstModes),firstModes,hlgPeakNits.x));
 }
 float3 load_second(float2 uv,float2 displayUv) {
-    if(doviSignalMeta[1].x>0.5 && (displayUv.x<doviTrimC[1].z || displayUv.y<doviTrimC[1].w ||
-       displayUv.x>doviTrimD[1].x || displayUv.y>doviTrimD[1].y)) return 0.0;
+    if (dovi_outside_active_area(1,displayUv)) return 0.0;
     float y=secondY.SampleLevel(linearClamp,float3(uv,0),0);
     float2 chroma=secondUv.SampleLevel(linearClamp,float3(left_chroma_uv(secondUv,uv),0),0);
     if(doviSignalMeta[1].x>1.5) {
@@ -835,12 +833,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 p1=(float2(x1,id.y)+0.5)/float2(outputSize);
     float3 a0 = display_map_encoded(0,p0,
         canonical(firstRgb.SampleLevel(linearClamp,p0,0).rgb,firstModes.z,0));
+    if (dovi_outside_active_area(0,p0)) a0=0.0;
     float3 a1 = display_map_encoded(0,p1,
         canonical(firstRgb.SampleLevel(linearClamp,p1,0).rgb,firstModes.z,0));
+    if (dovi_outside_active_area(0,p1)) a1=0.0;
     float3 b0 = display_map_encoded(1,p0,
         canonical(secondRgb.SampleLevel(linearClamp,p0,0).rgb,secondModes.z,1));
+    if (dovi_outside_active_area(1,p0)) b0=0.0;
     float3 b1 = display_map_encoded(1,p1,
         canonical(secondRgb.SampleLevel(linearClamp,p1,0).rgb,secondModes.z,1));
+    if (dovi_outside_active_area(1,p1)) b1=0.0;
     accumulate_scene_metrics(x,id.y,a0,b0);
     [unroll] for(uint channel=0;channel<3;++channel) {
         store_pair(channel,id.y,x,a0[channel],a1[channel]);
@@ -1630,10 +1632,9 @@ TensorPreprocessResult D3D12TensorPreprocessor::SubmitPixelPair(
         2, slot->doviConstants->GetGPUVirtualAddress());
     DoviShaderConstantsPair trims{};
     for (int i = 0; i < 2; ++i) {
-        if (displayMapping.options[i][2] > 0.5f) {
-            const float peak = displayMapping.tone[i][0] > 0.5f ? displayMapping.tone[i][2] : 100.0f;
-            FillDoviTrimConstants(trims, i, i == 0 ? first : second, peak);
-        }
+        const float peak = displayMapping.tone[i][0] > 0.5f ? displayMapping.tone[i][2] : 100.0f;
+        FillDoviRgbConstants(trims, i, i == 0 ? first : second, peak,
+                             displayMapping.options[i][2] > 0.5f);
     }
     std::memcpy(slot->doviConstantsMapping, &trims, sizeof(trims));
     std::memcpy(slot->displayConstantsMapping, &displayMapping,
