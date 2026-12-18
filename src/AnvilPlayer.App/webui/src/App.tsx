@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, use
 import { AnimatePresence, m } from 'motion/react'
 import { depart, fade, fluid, reveal } from './motion'
 import { SlidingPages } from './SlidingPages'
-import { EpisodePanel, PlaybackInfo, usePlaybackQueue, type QueueControls } from './player/PlaybackPanels'
+import { EpisodePanel, PlaybackInfo, SignalDetails, usePlaybackQueue, type QueueControls } from './player/PlaybackPanels'
 import {
   Captions,
   Download,
@@ -1711,6 +1711,7 @@ function InspectorContent({
         <InfoRow label={t.frameRate} value={state.frameRate} emptyLabel={t.none} />
         <InfoRow label={t.hdr} value={state.hdrFormat} emptyLabel={t.none} />
         <InfoRow label={t.streams} value={state.streamCount || 0} emptyLabel={t.none} />
+        <SignalDetails state={state} />
       </div>
     )
   }

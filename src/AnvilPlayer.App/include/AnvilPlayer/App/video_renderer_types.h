@@ -36,7 +36,36 @@ enum class VideoRendererState : uint32_t {
     Stopping,
 };
 
+// Count only successful original presents. Overlay redraws and generated
+// frames must not inflate EL match rates or claim additional RPU samples.
+struct PresentedSignal {
+    uint64_t timeline = 0;
+    uint64_t serial = 0;
+    uint64_t originals = 0;
+    uint64_t matched = 0;
+    uint64_t residuals = 0;
+    uint64_t rpuFrames = 0;
+    int profile = 0;
+    int windows = 0;
+    int layerDeltaUs = 0;
+    int peak = 0;
+    int trimTarget = -1;
+    bool zeroCopy = false;
+    bool separateElGpu = false;
+    bool paired = false;
+    bool interleaved = false;
+    bool residual = false;
+    bool dynamicHdr = false;
+    bool authored = false;
+    bool hybrid = false;
+    bool rpu = false;
+    bool fp16 = false;
+    bool hdr = false;
+    bool hlg = false;
+};
+
 struct VideoRenderStats {
+    PresentedSignal signal;
     uint64_t frames = 0;
     uint64_t hardwareFrames = 0;
     uint64_t softwareYuvFrames = 0;

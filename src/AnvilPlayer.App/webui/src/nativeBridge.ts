@@ -10,7 +10,37 @@ type QueueMessage =
   | { type: 'command'; command: 'playbackQueue'; queue: PlaybackQueue; requestId: string; failed?: boolean }
   | { type: 'command'; command: 'playQueueItem'; queueId: string; index: number; requestId: string }
 
+export interface PresentedSignal {
+  profile: number
+  compat: number
+  interleaved: boolean
+  paired: boolean
+  elGpu: boolean
+  layerDeltaUs: number
+  matched: number
+  residual: boolean
+  residuals: number
+  rpu: boolean
+  rpuFrames: number
+  frames: number
+  zeroCopy: boolean
+  fp16: boolean
+  hybrid: boolean
+  dynamicHdr: boolean
+  authored: boolean
+  windows: number
+  output: string
+  peak: number
+  trimTarget: number
+  transfers: number
+  dropped: number
+  drift: number
+  renderUs: number
+}
+
 export interface PlayerState {
+  signal: PresentedSignal | null
+  systemDvActive: boolean
   uiLanguage: 'en' | 'zh'
   playbackState: 'Empty' | 'Stopped' | 'Playing' | 'Paused' | 'Opening' | string
   lastError: string
@@ -392,6 +422,8 @@ export type NativeCommand =
   | { type: 'command'; command: 'seekToRatio'; ratio: number }
 
 export const EMPTY_STATE: PlayerState = {
+  signal: null,
+  systemDvActive: false,
   uiLanguage: 'zh',
   playbackState: 'Empty',
   lastError: '',

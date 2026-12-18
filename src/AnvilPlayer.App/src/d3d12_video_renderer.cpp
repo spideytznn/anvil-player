@@ -210,6 +210,37 @@ bool FrameCarriesHdr(const NativeVideoFrame& frame) noexcept {
     return frame.color.IsHdr() || FrameDolbyVisionMetadata(frame) != nullptr;
 }
 
+void RecordPresentedSignal(PresentedSignal& signal, const NativeVideoFrame& frame,
+                           const CompositionConstants& output, bool bridge) {
+    if (signal.timeline != frame.timelineSerial) signal = {};
+    const bool original = !signal.originals || signal.serial != frame.serial;
+    const auto* dovi = FrameDolbyVisionMetadata(frame);
+    signal.timeline = frame.timelineSerial;
+    signal.serial = frame.serial;
+    signal.rpu = dovi != nullptr;
+    signal.profile = dovi ? dovi->profile : 0;
+    signal.zeroCopy = frame.HasD3D12Texture();
+    signal.paired = frame.enhancementMatched;
+    signal.separateElGpu = frame.enhancementHardware;
+    signal.layerDeltaUs = static_cast<int>(frame.layerDeltaUs);
+    signal.interleaved = frame.interleavedDolbyVision;
+    signal.residual = dovi && dovi->HasFelResidual() && frame.HasEnhancementSurface();
+    signal.dynamicHdr = output.hdr10PlusA[0] > 0.5f;
+    signal.authored = signal.dynamicHdr && frame.hdr10Plus->toneMappingPresent;
+    signal.windows = signal.dynamicHdr ? frame.hdr10Plus->numWindows : 0;
+    signal.hybrid = frame.hybridHdr || (dovi && frame.hdr10Plus && frame.hdr10Plus->valid);
+    signal.fp16 = bridge;
+    signal.hdr = output.hdrOutput > 0.5f;
+    signal.hlg = output.hdrOutput > 1.5f;
+    signal.peak = signal.hdr ? static_cast<int>(std::lround(output.targetPeakNits)) : 100;
+    if (original) {
+        ++signal.originals;
+        signal.matched += signal.paired;
+        signal.residuals += signal.residual;
+        signal.rpuFrames += signal.rpu;
+    }
+}
+
 float FrameSourcePeakNits(const NativeVideoFrame& frame) noexcept {
     const auto* dovi = FrameDolbyVisionMetadata(frame);
     return dovi && dovi->sourceMaxNits > 0.0f
@@ -3110,6 +3141,7 @@ bool D3D12VideoRenderer::TryRenderDolbyVisionWithLibplacebo(
         std::scoped_lock lock(statsMutex_);
         ++renderStats_.frames;
         ++renderStats_.hardwareFrames;
+        RecordPresentedSignal(renderStats_.signal, frame, constants, true);
         renderStats_.totalRenderUs += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
         renderStats_.maxRenderUs = std::max(
             renderStats_.maxRenderUs,
@@ -3382,6 +3414,7 @@ bool D3D12VideoRenderer::RenderPixelFrame(const NativeVideoFrame& frame) {
         std::scoped_lock lock(statsMutex_);
         ++renderStats_.frames;
         ++renderStats_.bgraFrames;
+        RecordPresentedSignal(renderStats_.signal, frame, constants, false);
         renderStats_.bgraUploadUs += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
         renderStats_.totalRenderUs += static_cast<uint64_t>(std::max<int64_t>(0, elapsed));
         renderStats_.maxRenderUs = std::max(
@@ -3868,6 +3901,7 @@ bool D3D12VideoRenderer::RenderFrame(const NativeVideoFrame& frame) {
     {
         std::scoped_lock lock(statsMutex_);
         ++renderStats_.frames;
+        RecordPresentedSignal(renderStats_.signal, frame, constants, false);
         if (baseUpload || enhancementUpload) {
             ++renderStats_.softwareYuvFrames;
             renderStats_.yuvUploadUs += uploadUs;

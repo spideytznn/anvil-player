@@ -828,11 +828,17 @@ std::wstring MainWindow::BuildWebUiStateJson(const bool force) const {
     long long bufferedEndMs = positionMs;
     bool buffering = false;
     uint64_t networkBytesPerSecond = 0;
+    uint64_t cpuTransfers = 0;
+    uint64_t droppedFrames = 0;
+    int clockDrift = 0;
     if (backend_ == PlaybackBackend::NativeFfmpegD3D12 &&
         nativeVideoDecoder_ &&
         snapshot.media.has_value()) {
         const auto stats = nativeVideoDecoder_->Stats();
         buffering = stats.buffering;
+        cpuTransfers = stats.cpuTransferFrames;
+        droppedFrames = stats.droppedLate + stats.droppedSuperseded + stats.droppedQueueFull;
+        clockDrift = stats.driftMs;
         networkBytesPerSecond = stats.networkBytesPerSecond;
         if (buffering && durationMs > 0) {
             positionMs = std::clamp<long long>(stats.clockPosition.count(), 0, durationMs);
@@ -1058,6 +1064,43 @@ std::wstring MainWindow::BuildWebUiStateJson(const bool force) const {
     json << L"\"videoCodec\":\"" << JsonEscape(videoCodec) << L"\",";
     json << L"\"audioCodec\":\"" << JsonEscape(audioCodec) << L"\",";
     json << L"\"hdrFormat\":\"" << JsonEscape(hdrFormat) << L"\",";
+    const bool systemDv = systemDolbyVisionPlayer_.IsActive();
+    const auto& signal = rendererStats.signal;
+    const bool nativeSignal = hasVideo && !systemDv && backend_ == PlaybackBackend::NativeFfmpegD3D12 &&
+                              signal.originals > 0;
+    if (nativeSignal) {
+        const auto profile = signal.profile ? signal.profile : snapshot.media->dolbyVisionProfile;
+        json << std::boolalpha << L"\"signal\":{"
+             << L"\"profile\":" << profile
+             << L",\"compat\":" << snapshot.media->dolbyVisionCompatId
+             << L",\"interleaved\":" << (signal.interleaved || snapshot.media->dolbyVisionInterleaved)
+             << L",\"paired\":" << signal.paired
+             << L",\"elGpu\":" << signal.separateElGpu
+             << L",\"layerDeltaUs\":" << signal.layerDeltaUs
+             << L",\"matched\":" << signal.matched
+             << L",\"residual\":" << signal.residual
+             << L",\"residuals\":" << signal.residuals
+             << L",\"rpu\":" << signal.rpu
+             << L",\"rpuFrames\":" << signal.rpuFrames
+             << L",\"frames\":" << signal.originals
+             << L",\"zeroCopy\":" << signal.zeroCopy
+             << L",\"fp16\":" << signal.fp16
+             << L",\"hybrid\":" << signal.hybrid
+             << L",\"dynamicHdr\":" << signal.dynamicHdr
+             << L",\"authored\":" << signal.authored
+             << L",\"windows\":" << signal.windows
+             << L",\"output\":\"" << (signal.hlg ? L"HLG" : signal.hdr ? L"HDR10 · PQ" : L"SDR") << L"\""
+             << L",\"peak\":" << signal.peak
+             << L",\"trimTarget\":" << signal.trimTarget
+             << L",\"transfers\":" << cpuTransfers
+             << L",\"dropped\":" << droppedFrames
+             << L",\"drift\":" << clockDrift
+             << L",\"renderUs\":" << rendererStats.totalRenderUs / std::max<uint64_t>(1, rendererStats.frames)
+             << L"}," << std::noboolalpha;
+    } else {
+        json << L"\"signal\":null,";
+    }
+    json << L"\"systemDvActive\":" << (systemDv ? L"true" : L"false") << L",";
     json << L"\"resolution\":\"" << JsonEscape(resolution) << L"\",";
     json << L"\"frameRate\":\"" << JsonEscape(frameRate) << L"\",";
     json << L"\"streamCount\":" << streamCount << L",";

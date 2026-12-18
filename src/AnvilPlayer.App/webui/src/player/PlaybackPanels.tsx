@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { AnimatePresence, m } from 'motion/react'
-import { AudioLines, Cpu, Film, Monitor, X } from 'lucide-react'
+import { Activity, AudioLines, Cpu, Film, Layers, Monitor, X } from 'lucide-react'
 import { postNativeCommand, subscribeNativeMessages, type PlaybackQueue, type PlayerState } from '../nativeBridge'
 import { reveal } from '../motion'
 
@@ -86,24 +86,75 @@ export function EpisodePanel({ controls, zh, close }: { controls: QueueControls;
   )
 }
 
+export function SignalDetails({ state }: { state: PlayerState }) {
+  const zh = state.uiLanguage === 'zh'
+  const s = state.signal
+  if (!s || state.systemDvActive) return null
+  const items = [
+    [zh ? '原始帧' : 'Originals', s.frames],
+    [zh ? '调度丢帧' : 'Dropped', s.dropped],
+    [zh ? '渲染均值' : 'Render', `${(s.renderUs / 1000).toFixed(2)} ms`],
+    [zh ? '时钟偏差' : 'Drift', `${s.drift} ms`],
+    [zh ? '回读帧' : 'Readbacks', s.transfers]
+  ]
+  if (s.profile) items.push(['RPU', `${s.rpuFrames} / ${s.frames}`])
+  if (s.profile === 7) {
+    const rate = Math.floor(1000 * s.matched / Math.max(1, s.frames)) / 10
+    items.push([zh ? '双层匹配' : 'Paired', `${rate.toFixed(1)}%`],
+      ['FEL', s.residuals], [zh ? '层间偏差' : 'EL offset', s.paired ? `${s.layerDeltaUs} μs` : '—'])
+  }
+  if (s.dynamicHdr) items.push([zh ? '映射窗口' : 'Windows', s.windows])
+  if (s.trimTarget >= 0) items.push(['CM v4.0', `L8 · #${s.trimTarget}`])
+  return (
+    <div className="signal-details">
+      {items.map(([label, value]) => <span key={label}>{label}<b>{value}</b></span>)}
+    </div>
+  )
+}
+
 export function PlaybackInfo({ state }: { state: PlayerState }) {
   const zh = state.uiLanguage === 'zh'
+  const s = state.signal
+  const output = state.systemDvActive ? 'Media Foundation' : s?.output || '—'
+  const source = s?.profile
+    ? `Dolby Vision P${s.profile}${s.hybrid ? ' + HDR10+' : ''}`
+    : s?.dynamicHdr ? 'HDR10+' : state.hdrFormat || 'SDR'
+  const layer = s?.interleaved ? (zh ? '单轨双层' : 'Interleaved') : (zh ? '双轨' : 'Dual track')
+  const mapping = s?.residual ? 'FEL · BL + EL + RPU'
+    : s?.rpu ? (s.paired ? 'MEL · BL + RPU' : 'BL + RPU')
+      : s?.dynamicHdr ? 'ST 2094-40' : s?.profile === 7 ? (zh ? '基础层回退' : 'Base only') : '—'
+  const method = s?.zeroCopy ? (zh ? 'GPU 零拷贝' : 'Zero copy')
+    : s?.transfers ? (zh ? '硬解回读' : 'Readback') : (zh ? '软件解码' : 'Software')
+  const processing = state.systemDvActive ? (zh ? '接收端信号未验证' : 'Sink signal unverified')
+    : s?.profile === 7 && !s.paired ? (zh ? '增强层未配对' : 'EL unavailable')
+      : s?.paired ? `${layer} · EL ${s.elGpu ? 'GPU' : 'CPU'}`
+        : s?.dynamicHdr ? (s.authored ? (zh ? '片源曲线' : 'Authored') : (zh ? '场景统计' : 'Scene statistics'))
+          : s?.fp16 ? 'libplacebo · FP16' : state.backendLabel
   const rows = [
-    { icon: Film, label: zh ? '视频' : 'Video', value: state.resolution, detail: [state.videoCodec, state.frameRate].filter(Boolean).join(' · ') },
-    { icon: Monitor, label: zh ? '显示输出' : 'Display', value: state.hdrOutput && state.windowsHdrEnabled && state.hdrAvailable ? state.hdrFormat || 'HDR' : 'SDR',
-      detail: state.refreshRateSyncActive ? `${state.refreshRateSyncHz} Hz` : `Windows HDR · ${state.windowsHdrEnabled ? zh ? '开' : 'On' : zh ? '关' : 'Off'}` },
-    { icon: AudioLines, label: zh ? '音频' : 'Audio', value: state.audioCodec, detail: state.audioPassthroughActive ? (zh ? '音频直通' : 'Passthrough') : state.audioTracks.find((track) => track.index === state.audioSelectedTrack)?.label },
-    { icon: Cpu, label: zh ? '播放引擎' : 'Engine', value: state.runtimeLabel, detail: state.backendLabel }
+    { icon: Film, label: zh ? '片源' : 'Source', value: source, detail: [state.resolution, state.frameRate].filter(Boolean).join(' · ') },
+    { icon: Cpu, label: zh ? '视频解码' : 'Decoder', value: s ? method : state.runtimeLabel,
+      detail: [state.videoCodec, s?.zeroCopy ? 'D3D12VA' : state.backendLabel, s?.fp16 && 'FP16'].filter(Boolean).join(' · ') },
+    { icon: Layers, label: zh ? '画面处理' : 'Processing', value: state.systemDvActive ? (zh ? '系统托管' : 'System') : mapping, detail: processing },
+    { icon: Monitor, label: zh ? '播放器输出' : 'Player output', value: output,
+      detail: s ? [s.output !== 'HLG' && `${s.peak} nits`, s.output === 'SDR' ? 'BT.709' : 'BT.2020', state.refreshRateSyncActive && `${state.refreshRateSyncHz} Hz`].filter(Boolean).join(' · ') : state.backendLabel }
   ]
   return (
-    <div className="playback-specs">
-      {rows.map(({ icon: Icon, label, value, detail }) => (
-        <div key={label}>
-          <span><Icon size={14} />{label}</span>
-          <strong title={value}>{value || '—'}</strong>
-          <small title={detail}>{detail || '—'}</small>
-        </div>
-      ))}
+    <div className="playback-report">
+      <div className="playback-specs">
+        {rows.map(({ icon: Icon, label, value, detail }) => (
+          <div key={label}>
+            <span><Icon size={14} />{label}</span>
+            <strong title={value}><m.i key={value} {...reveal}>{value || '—'}</m.i></strong>
+            <small title={detail}>{detail || '—'}</small>
+          </div>
+        ))}
+      </div>
+      <div className="signal-band">
+        <Activity size={14} /><SignalDetails state={state} />
+        <span className="signal-audio" title={state.audioTracks.find(t => t.index === state.audioSelectedTrack)?.label}>
+          <AudioLines size={14} />{state.audioCodec || '—'}{state.audioPassthroughActive && (zh ? ' · 直通' : ' · Direct')}
+        </span>
+      </div>
     </div>
   )
 }
