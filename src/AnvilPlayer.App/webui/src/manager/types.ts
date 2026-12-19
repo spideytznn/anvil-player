@@ -89,6 +89,7 @@ export interface MediaItem {
   inPlaylist?: boolean
   playlistIds?: string[]
   addedDaysAgo: number
+  dateCreated?: number
   poster: string
   backdrop: string
   tagline: string
@@ -120,6 +121,7 @@ export interface MediaItem {
   mediaSourceId?: string
   providerItemId?: string
   seriesId?: string
+  seriesName?: string
   versionLabel?: string
   collectionDissolved?: boolean
   trailerUrl?: string

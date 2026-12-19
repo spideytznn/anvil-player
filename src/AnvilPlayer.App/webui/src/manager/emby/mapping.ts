@@ -426,28 +426,45 @@ export function itemTypesForLibraryView(view: LibraryView | undefined): string {
   }
 }
 
-export function itemTypesForSearch(view: LibraryView | undefined): string {
-  switch (view) {
-    case 'movies': return 'BoxSet,Movie,Video,Episode'
-    case 'series': return 'Series,Episode'
-    case 'folders': return 'Folder'
-    default: return 'BoxSet,Movie,Series,Video,Episode'
-  }
-}
-
 export function searchResultPriority(item: EmbyItem): number {
   switch (item.Type) {
     case 'BoxSet': return 0
     case 'Movie': return 1
     case 'Video': return 2
     case 'Series': return 3
-    case 'Episode': return 4
     default: return 4
   }
 }
 
 export function orderSearchResults(items: EmbyItem[]): EmbyItem[] {
-  return items
+  // A server can return the series, its episodes, or both. Prefer the actual
+  // series and never carry an episode's playback target into a series card.
+  const cards = new Map<string, EmbyItem>()
+  for (const item of items) {
+    if (item.Type !== 'Episode' && item.Type !== 'Season') {
+      cards.set(item.Id, item)
+    } else if (item.SeriesId && !cards.has(item.SeriesId)) {
+      cards.set(item.SeriesId, {
+        Id: item.SeriesId,
+        Type: 'Series',
+        Name: item.SeriesName ?? item.Name,
+        ImageTags: item.SeriesPrimaryImageTag ? { Primary: item.SeriesPrimaryImageTag } : undefined,
+        ParentBackdropImageTags: item.ParentBackdropImageTags,
+        ParentBackdropItemId: item.ParentBackdropItemId
+      })
+    }
+  }
+  // Separate libraries on the same server may point at the same show.
+  // Only collapse confirmed provider matches, preferring the fuller listing.
+  const unique = new Map<string, EmbyItem>()
+  for (const item of cards.values()) {
+    const ids = item.Type === 'Series' ? item.ProviderIds : undefined
+    const provider = ids && ['Tmdb', 'Tvdb', 'Imdb'].find(key => ids[key] && ids[key] !== '0')
+    const key = provider ? `${provider}:${ids?.[provider]}` : `id:${item.Id}`
+    const previous = unique.get(key)
+    if (!previous || (item.ChildCount ?? 0) > (previous.ChildCount ?? 0)) unique.set(key, item)
+  }
+  return Array.from(unique.values())
     .map((item, index) => ({ item, index }))
     .sort((a, b) => {
       const priority = searchResultPriority(a.item) - searchResultPriority(b.item)
@@ -556,6 +573,7 @@ export function mapItem(
   const mapped: MediaItem = {
     id: item.Id,
     seriesId: item.Type === 'Episode' ? item.SeriesId : undefined,
+    seriesName: item.Type === 'Episode' ? item.SeriesName : undefined,
     title: episodeTitle ?? item.Name ?? '未命名',
     originalTitle: item.OriginalTitle ?? item.SortName ?? item.Name ?? '',
     type,
@@ -565,7 +583,7 @@ export function mapItem(
     sourceId,
     libraryViewId,
     genres: item.Genres?.length ? item.Genres : ['未分类'],
-    country: item.ProductionLocations?.[0] ?? '',
+    country: item.ProductionLocations?.join(' / ') ?? '',
     quality: qualityLabel(item),
     videoSpec: videoSpecLabel(item),
     audioSpec: audioSpecLabel(item),
@@ -575,6 +593,8 @@ export function mapItem(
     watched: item.UserData?.Played ?? false,
     favorite: item.UserData?.IsFavorite ?? false,
     addedDaysAgo: daysSince(item.UserData?.LastPlayedDate ?? item.DateCreated),
+    dateCreated: timestampFromDate(item.DateCreated),
+    fileSizeBytes: item.MediaSources?.[0]?.Size,
     poster: imageBackground(session, item, 'Primary'),
     backdrop: imageBackground(session, item, 'Backdrop'),
     tagline: item.Taglines?.[0] ?? '',

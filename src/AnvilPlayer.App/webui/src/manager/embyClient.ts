@@ -36,7 +36,6 @@ import {
   filterSupportedLatestItems,
   imageBackground,
   itemTypesForLibraryView,
-  itemTypesForSearch,
   latestItemTypesForView,
   mapEpisodeItem,
   mapItem,
@@ -78,6 +77,20 @@ export interface EmbyLibrarySnapshot {
   totalRecordCount: number
 }
 
+interface PageCursor {
+  start: number
+  total?: number
+  firstId: string
+}
+
+// Keep independent positions for title and episode queries. A null cursor
+// marks an exhausted stream, an absent cursor starts at the first result.
+export interface EmbyListingWindow {
+  titles?: PageCursor | null
+  episodes?: PageCursor | null
+  exactSeries?: boolean
+}
+
 export interface EmbySearchOptions {
   libraryViewId?: string
   view?: LibraryView
@@ -85,6 +98,8 @@ export interface EmbySearchOptions {
   sortKey?: SortKey
   sortOrder?: SortOrder
   limit?: number
+  window?: EmbyListingWindow
+  catalogParams?: Record<string, string | number | boolean>
   signal?: AbortSignal
 }
 
@@ -811,6 +826,60 @@ export async function resolveEmbyPlaybackTarget(
   throw new Error('这个条目暂时不能直接播放')
 }
 
+// Collect the whole scope before applying client-side facets. Some servers cap
+// page sizes or ignore StartIndex, so use the returned size and guard repeats.
+async function embyListing(
+  session: EmbySession,
+  options: EmbySearchOptions,
+  params: Record<string, string | boolean | undefined>
+): Promise<EmbyItem[]> {
+  const sort = sortParamsForSearch(options.sortKey, options.sortOrder)
+  const rows: EmbyItem[] = []
+  const seen = new Set<string>()
+  const stream = params.IncludeItemTypes === 'Episode' ? 'episodes' : 'titles'
+  const cursor = options.window?.[stream]
+  if (cursor === null) return []
+  let startIndex = cursor?.start ?? 0
+  if (options.window) options.window[stream] = null
+  while (options.limit === undefined || rows.length < options.limit) {
+    options.signal?.throwIfAborted()
+    const limit = Math.min(EMBY_LIST_PAGE_SIZE, (options.limit ?? Infinity) - rows.length)
+    const response = await fetchJson<EmbyItemsResponse>(
+      apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items`, {
+        Recursive: true,
+        ParentId: options.libraryViewId,
+        Fields: EMBY_ITEM_FIELDS + ',ProviderIds,ChildCount',
+        StartIndex: startIndex,
+        Limit: limit,
+        ...sort,
+        ...filterParamsForSearch(options.filterKey),
+        ...params,
+        ...options.catalogParams
+      }),
+      { method: 'GET', headers: authHeadersForSession(session), signal: options.signal },
+      '读取 Emby 媒体条目'
+    )
+    const page = response.Items ?? []
+    if (cursor && page[0]?.Id === cursor.firstId) break
+    const previous = rows.length
+    for (const item of page) {
+      if (seen.has(item.Id)) continue
+      seen.add(item.Id)
+      rows.push(item)
+    }
+    startIndex += page.length
+    if (rows.length === previous) break
+    // Some servers report zero even for a non-empty search.
+    const total = response.TotalRecordCount || undefined
+    if (total ? startIndex >= total : page.length < limit) break
+    if (options.window && (!total || total > EMBY_LIST_PAGE_SIZE * 2 || rows.length >= EMBY_LIST_PAGE_SIZE)) {
+      options.window[stream] = { start: startIndex, total, firstId: page[0].Id }
+      break
+    }
+  }
+  return rows
+}
+
 export async function searchEmbyLibrary(
   session: EmbySession,
   query: string,
@@ -818,94 +887,85 @@ export async function searchEmbyLibrary(
 ): Promise<MediaItem[]> {
   const searchTerm = query.trim()
   if (!searchTerm) return []
-
   const sourceId = sourceIdForSession(session)
-  const sort = sortParamsForSearch(options.sortKey, options.sortOrder)
-  const limit = options.limit ?? 80
-  const itemTypes = itemTypesForSearch(options.view)
-  const responsePromise = fetchJson<EmbyItemsResponse>(
-    apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items`, {
-      Recursive: true,
-      ParentId: options.libraryViewId,
-      SearchTerm: searchTerm,
-      IncludeItemTypes: itemTypes,
-      Fields: EMBY_ITEM_FIELDS,
-      Limit: limit,
-      SortBy: sort.SortBy,
-      SortOrder: sort.SortOrder,
-      ...filterParamsForSearch(options.filterKey)
-    }),
-    { method: 'GET', headers: authHeadersForSession(session), signal: options.signal },
-    '鎼滅储 Emby'
-  )
-
-  const seriesResponsePromise = itemTypes.split(',').includes('Series')
-    ? fetchJson<EmbyItemsResponse>(
-        apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items`, {
-          Recursive: true,
-          ParentId: options.libraryViewId,
+  const itemTypes = itemTypesForLibraryView(options.view)
+  // Episode matches need only the series identity and artwork. Keep them out
+  // of the title query so long shows cannot crowd out movies.
+  const [items, episodes] = await Promise.all([
+    embyListing(session, options, { SearchTerm: searchTerm, IncludeItemTypes: itemTypes }),
+    itemTypes.split(',').includes('Series')
+      ? embyListing(session, options, {
           SearchTerm: searchTerm,
-          IncludeItemTypes: 'Series',
-          Fields: EMBY_ITEM_FIELDS,
-          Limit: limit,
-          SortBy: sort.SortBy,
-          SortOrder: sort.SortOrder,
-          ...filterParamsForSearch(options.filterKey)
+          IncludeItemTypes: 'Episode',
+          Fields: 'SeriesId,SeriesName,SeriesPrimaryImageTag,ParentBackdropImageTags,ParentBackdropItemId'
+        }).catch(() => {
+          options.signal?.throwIfAborted()
+          return []
+        })
+      : []
+  ])
+  // An episode title can match even when its series title doesn't. Load
+  // missing parents in batches so year, rating and favorite filters still
+  // use the show rather than a single episode's metadata.
+  const normalized = searchTerm.toLowerCase()
+  const exactSeries = options.window?.exactSeries || items.some(item => item.Type === 'Series' &&
+    [item.Name, item.OriginalTitle].some(name => name?.trim().toLowerCase() === normalized))
+  if (exactSeries && options.window) {
+    options.window.exactSeries = true
+    options.window.episodes = null
+  }
+  const matches = exactSeries
+    ? items.filter(item => item.Type !== 'Episode' && item.Type !== 'Season')
+    : [...items, ...episodes]
+  const parents = new Set(items.filter(item => item.Type === 'Series').map(item => item.Id))
+  const missing = new Set<string>()
+  for (const row of matches) {
+    if (row.SeriesId && !parents.has(row.SeriesId)) missing.add(row.SeriesId)
+  }
+  const ids = [...missing]
+  const batchSize = 64
+  for (let index = 0; index < ids.length; index += batchSize) {
+    options.signal?.throwIfAborted()
+    const batch = ids.slice(index, index + batchSize)
+    try {
+      const response = await fetchJson<EmbyItemsResponse>(
+        apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items`, {
+          Ids: batch.join(','), IncludeItemTypes: 'Series', Fields: EMBY_ITEM_FIELDS + ',ProviderIds,ChildCount', Limit: batch.length
         }),
         { method: 'GET', headers: authHeadersForSession(session), signal: options.signal },
-        'Search Emby series'
+        '读取 Emby 剧集信息'
       )
-    : Promise.resolve(undefined)
-  const [response, seriesResponse] = await Promise.all([responsePromise, seriesResponsePromise])
-  const uniqueItems = [...(seriesResponse?.Items ?? []), ...(response.Items ?? [])].filter((item, index, rows) =>
-    rows.findIndex((candidate) => candidate.Id === item.Id) === index
-  )
-
-  return orderSearchResults(uniqueItems)
-    .slice(0, limit)
-    .map((item) => mapItem(session, sourceId, item, options.libraryViewId))
+      for (const item of response.Items ?? []) {
+        if (item.Type === 'Series' && batch.includes(item.Id)) matches.push(item)
+      }
+    } catch {
+      options.signal?.throwIfAborted()
+      // Continue with the series ID and artwork supplied by the episode.
+      break
+    }
+  }
+  return orderSearchResults(matches)
+    .slice(0, options.limit)
+    .map(item => mapItem(session, sourceId, item, options.libraryViewId))
 }
 
-export async function listEmbyLibraryView(
-  session: EmbySession,
-  options: EmbySearchOptions & { libraryViewId: string }
-): Promise<MediaItem[]> {
+export async function listEmbyLibraryView(session: EmbySession, options: EmbySearchOptions): Promise<MediaItem[]> {
   const sourceId = sourceIdForSession(session)
-  const sort = sortParamsForSearch(options.sortKey, options.sortOrder)
-  const views = await fetchJson<import('./emby/core').EmbyViewsResponse>(
-    apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Views`),
-    { method: 'GET', headers: authHeadersForSession(session), signal: options.signal },
-    '读取 Emby 媒体库'
-  )
-  const collectionType = views.Items?.find((view) => view.Id === options.libraryViewId)?.CollectionType
-  const folderStructured = collectionType !== 'movies' && collectionType !== 'tvshows'
-  const rows: EmbyItem[] = []
-  let startIndex = 0
-
-  while (true) {
-    const response = await fetchJson<EmbyItemsResponse>(
-      apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items`, {
-        Recursive: !folderStructured,
-        ParentId: options.libraryViewId,
-        IncludeItemTypes: folderStructured ? 'Folder,BoxSet,Movie,Series,Video' : itemTypesForLibraryView(options.view),
-        Fields: EMBY_ITEM_FIELDS,
-        StartIndex: startIndex,
-        Limit: EMBY_LIST_PAGE_SIZE,
-        SortBy: sort.SortBy,
-        SortOrder: sort.SortOrder,
-        ...filterParamsForSearch(options.filterKey)
-      }),
+  let folderStructured = false
+  if (options.libraryViewId) {
+    const views = await fetchJson<import('./emby/core').EmbyViewsResponse>(
+      apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Views`),
       { method: 'GET', headers: authHeadersForSession(session), signal: options.signal },
       '读取 Emby 媒体库'
     )
-    const page = response.Items ?? []
-    rows.push(...page)
-    startIndex += page.length
-    if (!page.length || page.length < EMBY_LIST_PAGE_SIZE ||
-        (response.TotalRecordCount !== undefined && startIndex >= response.TotalRecordCount)) break
+    const type = views.Items?.find(view => view.Id === options.libraryViewId)?.CollectionType
+    folderStructured = type !== 'movies' && type !== 'tvshows'
   }
-
-  return rows.map((item) => mapItem(session, sourceId, item, options.libraryViewId))
+  const rows = await embyListing(session, options, {
+    Recursive: !folderStructured,
+    IncludeItemTypes: folderStructured ? 'Folder,BoxSet,Movie,Series,Video' : itemTypesForLibraryView(options.view)
+  })
+  return rows.map(item => mapItem(session, sourceId, item, options.libraryViewId))
 }
 
 export async function searchEmbyPersonLibrary(
@@ -916,33 +976,13 @@ export async function searchEmbyPersonLibrary(
   const personName = person.name.trim()
   const personId = person.id?.includes(':') ? '' : person.id?.trim() ?? ''
   if (!personName && !personId) return []
-
   const sourceId = sourceIdForSession(session)
-  const sort = sortParamsForSearch(options.sortKey, options.sortOrder)
-  const response = await fetchJson<EmbyItemsResponse>(
-    apiUrl(session.apiBaseUrl, `/Users/${session.userId}/Items`, {
-      Recursive: true,
-      ParentId: options.libraryViewId,
-      PersonIds: personId || undefined,
-      Person: personId ? undefined : personName,
-      IncludeItemTypes: options.view === 'movies'
-        ? 'BoxSet,Movie,Video'
-        : options.view === 'series'
-          ? 'Series'
-          : 'BoxSet,Movie,Series,Video',
-      Fields: EMBY_ITEM_FIELDS,
-      Limit: options.limit ?? 80,
-      SortBy: sort.SortBy,
-      SortOrder: sort.SortOrder,
-      ...filterParamsForSearch(options.filterKey)
-    }),
-    { method: 'GET', headers: authHeadersForSession(session), signal: options.signal },
-    '搜索 Emby 演员作品'
-  )
-
-  return orderSearchResults(response.Items ?? []).map((item) =>
-    mapItem(session, sourceId, item, options.libraryViewId)
-  )
+  const rows = await embyListing(session, options, {
+    PersonIds: personId || undefined,
+    Person: personId ? undefined : personName,
+    IncludeItemTypes: itemTypesForLibraryView(options.view)
+  })
+  return orderSearchResults(rows).map(item => mapItem(session, sourceId, item, options.libraryViewId))
 }
 
 async function loadSimilarItems(session: EmbySession, sourceId: string, itemId: string, libraryViewId?: string, signal?: AbortSignal): Promise<MediaItem[]> {

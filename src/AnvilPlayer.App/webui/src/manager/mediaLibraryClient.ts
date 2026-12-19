@@ -46,7 +46,7 @@ function filterByNav(items: MediaItem[], navKey: NavKey): MediaItem[] {
   }
 }
 
-function filterByView(items: MediaItem[], view: LibraryView): MediaItem[] {
+export function filterByView(items: MediaItem[], view: LibraryView): MediaItem[] {
   switch (view) {
     case 'movies': return items.filter((item) => item.type === 'movie')
     case 'series': return items.filter((item) => item.type === 'series')
@@ -119,9 +119,44 @@ export function sortContinueWatchingItems(items: MediaItem[]): MediaItem[] {
 }
 
 function matchesSearch(item: MediaItem, normalized: string): boolean {
-  return `${item.title} ${item.originalTitle} ${item.genres.join(' ')}`
-    .toLowerCase()
-    .includes(normalized)
+  const fields = `${item.title} ${item.originalTitle} ${item.genres.join(' ')}`
+  if (fields.toLowerCase().includes(normalized) || item.seriesName?.toLowerCase().includes(normalized)) return true
+  if (item.type !== 'series') return false
+  const matchesEpisode = (episode: EpisodeItem) => episode.title.toLowerCase().includes(normalized)
+  return item.seasons?.length
+    ? item.seasons.some(season => season.episodes.some(matchesEpisode))
+    : Boolean(item.episodes?.some(matchesEpisode))
+}
+
+// Resume and playlist snapshots can contain standalone episodes. Resolve
+// them only for search, leaving the original queue and progress untouched.
+function searchCards(matches: MediaItem[], library: MediaItem[]): MediaItem[] {
+  if (!matches.some(item => item.seriesId)) return matches
+  const key = (item: MediaItem) => JSON.stringify([item.sourceId, item.seriesId || item.id])
+  const cards = new Map<string, MediaItem>()
+  for (const item of matches) {
+    const id = key(item)
+    if (!item.seriesId || !cards.has(id)) cards.set(id, item)
+  }
+  if (Array.from(cards.values()).some(item => item.seriesId)) {
+    for (const item of library) {
+      if (item.type !== 'series') continue
+      const id = key(item)
+      if (cards.get(id)?.seriesId) cards.set(id, item)
+    }
+  }
+  return Array.from(cards.values(), item => {
+    if (!item.seriesId) return item
+    // Older Emby caches stored only the formatted episode title.
+    const title = item.seriesName || item.title.split(/ - S\d+:E\d+ - /i)[0]
+    return {
+      id: item.seriesId, sourceId: item.sourceId, libraryViewId: item.libraryViewId,
+      type: 'series', title, originalTitle: title, year: 0, rating: 0, runtime: '',
+      genres: item.genres, country: item.country, quality: '', progress: 0, watched: false,
+      favorite: false, addedDaysAgo: item.addedDaysAgo, poster: item.poster, backdrop: item.backdrop,
+      tagline: '', overview: '', metadataProvider: item.metadataProvider
+    }
+  })
 }
 
 function sourceIdFromName(name: string): string {
@@ -290,6 +325,7 @@ function tinyNestedItemForCache(item: MediaItem): MediaItem {
     inPlaylist: item.inPlaylist,
     playlistIds: item.playlistIds,
     addedDaysAgo: item.addedDaysAgo,
+    dateCreated: item.dateCreated,
     poster: item.poster,
     backdrop: '',
     tagline: '',
@@ -308,6 +344,7 @@ function tinyNestedItemForCache(item: MediaItem): MediaItem {
     mediaSourceId: item.mediaSourceId,
     providerItemId: item.providerItemId,
     seriesId: item.seriesId,
+    seriesName: item.seriesName,
     versionLabel: item.versionLabel,
     collectionDissolved: item.collectionDissolved,
     trailerUrl: item.trailerUrl,
@@ -560,9 +597,10 @@ export function createEmptyLibraryClient(): MediaLibraryClient {
       const queryItems = query.navKey.startsWith('source:') || includesUserCollections
         ? items
         : localLibraryItems(items, sources)
-      const viewItems = filterByView(filterByLibraryView(filterByNav(queryItems, query.navKey), homeSections, query.libraryViewId), query.view)
+      const scoped = filterByLibraryView(filterByNav(queryItems, query.navKey), homeSections, query.libraryViewId)
       const search = query.search.trim().toLowerCase()
-      const filteredItems = filterByMediaFilter(search ? viewItems.filter((item) => matchesSearch(item, search)) : viewItems, query.filterKey)
+      const filtered = filterByMediaFilter(search ? scoped.filter(item => matchesSearch(item, search)) : scoped, query.filterKey)
+      const filteredItems = filterByView(search ? searchCards(filtered, queryItems) : filtered, query.view)
       return (query.navKey === 'continue' || query.filterKey === 'inProgress') && query.sortKey === 'recent'
         ? sortContinueWatchingItems(filteredItems)
         : sortItems(filteredItems, query.sortKey, query.sortOrder)

@@ -17,6 +17,7 @@ export const EMBY_ITEM_FIELDS = [
   'PrimaryImageAspectRatio',
   'Overview',
   'Genres',
+  'ProductionLocations',
   'ProductionYear',
   'RunTimeTicks',
   'DateCreated',
@@ -110,6 +111,7 @@ export interface EmbyMediaStream {
 
 export interface EmbyMediaSource {
   Id?: string
+  Size?: number
   Name?: string
   Container?: string
   Bitrate?: number
@@ -124,6 +126,7 @@ export interface EmbyMediaSource {
 
 export interface EmbyItem {
   Id: string
+  ProviderIds?: Record<string, string>
   PlaylistItemId?: string
   Name?: string
   OriginalTitle?: string

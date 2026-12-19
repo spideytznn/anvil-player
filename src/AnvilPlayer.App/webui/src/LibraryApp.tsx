@@ -2,9 +2,8 @@ import { UpdateNotice, UpdatePanel } from './library/AppUpdates'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from 'react'
 import {
   Activity,
-  ArrowDownWideNarrow,
   ArrowLeft,
-  ArrowUpNarrowWide,
+  SlidersHorizontal,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -41,7 +40,7 @@ import {
 } from 'lucide-react'
 import { applyAppearanceSettings } from './appearance'
 import { loadSavedEmbyConnections, removeSavedEmbyConnection, saveSavedEmbyConnection, type SavedEmbyConnection } from './manager/connectionStorage'
-import { createEmptyLibraryClient, filterByLibraryView, sortContinueWatchingItems } from './manager/mediaLibraryClient'
+import { createEmptyLibraryClient, filterByLibraryView, filterByView, sortContinueWatchingItems } from './manager/mediaLibraryClient'
 import {
   addItemToEmbyPlaylist,
   createEmbyPlaylist,
@@ -59,6 +58,7 @@ import {
   searchEmbyPersonLibrary,
   setEmbyFavorite,
   type EmbyLibrarySnapshot,
+  type EmbyListingWindow,
   type EmbyPlaylistSnapshot,
   type EmbySession
 } from './manager/embyClient'
@@ -158,6 +158,8 @@ import {
   homeCardViewId as extractedHomeCardViewId
 } from './library/LibraryHome'
 import { LibraryList } from './library/LibraryList'
+import { LibraryFilterPanel } from './library/LibraryFilterPanel'
+import { activeFilterCount, applyLibraryFilters, defaultFilters, embyCatalogParams, type LibraryFilters } from './manager/libraryFilters'
 import {
   FileServiceDirectoryBrowser as SourceDirectoryBrowser,
   SourceManager,
@@ -168,6 +170,7 @@ import { useLibraryRequestCancellation } from './library/useLibraryRequestCancel
 import { useScrollEdgeFades } from './library/useScrollEdgeFades'
 
 const LIBRARY_LISTING_PAGE_SIZE = 60
+const defaultListingOrder = { sortKey: 'recent', sortOrder: 'descending' } as const
 const fallbackSource: LibrarySource = {
   id: 'unknown', name: '未归档', kind: 'Local', status: 'draft', itemCount: 0, location: ''
 }
@@ -465,15 +468,6 @@ function localizedViewTabs(language: UiLanguage): Array<{ key: LibraryView; labe
     { key: 'home', label: language === 'zh' ? '全部' : 'All' },
     { key: 'movies', label: navTranslations.movies[language] },
     { key: 'series', label: navTranslations.series[language] }
-  ]
-}
-
-function localizedSortOptions(language: UiLanguage): Array<{ key: SortKey; label: string }> {
-  return [
-    { key: 'recent', label: navTranslations.recent[language] },
-    { key: 'title', label: language === 'zh' ? '标题' : 'Title' },
-    { key: 'rating', label: navTranslations.rating[language] },
-    { key: 'year', label: navTranslations.release[language] }
   ]
 }
 
@@ -2504,7 +2498,7 @@ export default function LibraryApp(): JSX.Element {
   }
   const [sources, setSources] = useState<LibrarySource[]>([])
   const [allItems, setAllItems] = useState<MediaItem[]>([])
-  const [visibleItems, setVisibleItems] = useState<MediaItem[]>([])
+  const [listedItems, setListedItems] = useState<MediaItem[]>([])
   const [listingPage, setListingPage] = useState(1)
   const [detailItemsById, setDetailItemsById] = useState<Map<string, MediaItem>>(() => new Map())
   const [loadedDetailIds, setLoadedDetailIds] = useState<Set<string>>(() => new Set())
@@ -2513,16 +2507,42 @@ export default function LibraryApp(): JSX.Element {
   const [initialLibraryReady, setInitialLibraryReady] = useState(false)
   const [homeSections, setHomeSections] = useState<LibraryHomeSection[]>([])
   const [activeNav, setActiveNav] = useState<NavKey>(initialActiveNav)
-  const [activeView, setActiveView] = useState<LibraryView>('home')
+  const [browseView, setBrowseView] = useState<LibraryView>('home')
   // The tab responds immediately. Reflow the results when their data is ready.
   const [listedView, setListedView] = useState<LibraryView>('home')
-  const [sortKey, setSortKey] = useState<SortKey>('recent')
-  const [sortOrder, setSortOrder] = useState<SortOrder>('descending')
+  const [filters, setFilters] = useState(defaultFilters)
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const [listingStatus, setListingStatus] = useState<'ready' | 'loading' | 'cached'>('ready')
+  const [largeScope, setLargeScope] = useState('')
+  const [moreResults, setMoreResults] = useState<{ load: () => void; failed?: boolean; total?: number }>()
+  const filterCount = activeFilterCount(filters)
+  const [activeLibraryViewId, setActiveLibraryViewId] = useState('')
   const [mediaFilter, setMediaFilter] = useState<MediaFilterKey>('all')
   const [query, setQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [listedQuery, setListedQuery] = useState('')
+  const [searchView, setSearchView] = useState<LibraryView>('home')
+  // Fetch all types once per search. Switching tabs only reflows those cards.
+  const fullCatalog = (filtersOpen || filterCount > 0 || browseView !== 'home') && !debouncedQuery.trim() && mediaFilter === 'all'
+    && sources.some(source => source.kind === 'Emby' && activeNav === `source:${source.id}`)
+  const fetchCatalog = Boolean(activeLibraryViewId) || fullCatalog
+  const catalogScope = `${activeNav}|${activeLibraryViewId}`
+  const serverParams = fetchCatalog && largeScope === catalogScope && !debouncedQuery.trim()
+    ? JSON.stringify(embyCatalogParams(filters, browseView)) : '{}'
+  const activeView = debouncedQuery.trim() || fullCatalog ? 'home' : browseView
+  const selectedView = listedQuery ? searchView : browseView
+  const filteredItems = useMemo(() => applyLibraryFilters(listedItems, filters), [listedItems, filters])
+  const searchResults = useMemo(() => {
+    if (!listedQuery && !fullCatalog) return
+    return {
+      home: filteredItems,
+      movies: filterByView(filteredItems, 'movies'),
+      series: filterByView(filteredItems, 'series'),
+      folders: filterByView(filteredItems, 'folders')
+    }
+  }, [filteredItems, listedQuery, fullCatalog])
+  const visibleItems = searchResults?.[selectedView] ?? filteredItems
   const [personSearch, setPersonSearch] = useState<{ sourceId: string; personId: string; name: string } | undefined>()
-  const [activeLibraryViewId, setActiveLibraryViewId] = useState('')
   const [selectedId, setSelectedId] = useState('')
   const [isDetailOpen, setIsDetailOpen] = useState(false)
   const listingSectionRef = useRef<HTMLDivElement | null>(null)
@@ -2932,7 +2952,7 @@ export default function LibraryApp(): JSX.Element {
       setAllItems(allRows)
       setContinueItems(continueRows)
       setHomeSections(homeRows)
-      setVisibleItems(visibleRows)
+      setListedItems(visibleRows)
       if (sourceRows.length && !savedConnection) {
         setSourceSetupMode('hidden')
       }
@@ -2966,8 +2986,8 @@ export default function LibraryApp(): JSX.Element {
           navKey,
           view: options.view ?? activeView,
           search: options.search ?? debouncedQuery,
-          sortKey: options.sortKey ?? sortKey,
-          sortOrder: options.sortOrder ?? sortOrder,
+          sortKey: options.sortKey ?? defaultListingOrder.sortKey,
+          sortOrder: options.sortOrder ?? defaultListingOrder.sortOrder,
           filterKey: options.filterKey ?? mediaFilter,
           libraryViewId: activeSourceKind === 'Emby' ? options.libraryViewId ?? activeLibraryViewId : undefined
         }),
@@ -2977,7 +2997,7 @@ export default function LibraryApp(): JSX.Element {
       setSources(sourceRows)
       setAllItems(allRows)
       setContinueItems(continueRows)
-      setVisibleItems(visibleRows)
+      setListedItems(visibleRows)
       setHomeSections(homeRows)
       return visibleRows
     }
@@ -3077,11 +3097,11 @@ export default function LibraryApp(): JSX.Element {
 
       if (activate) {
         setActiveNav(sourceNav)
-        setActiveView('home')
+        setBrowseView('home')
         setActiveLibraryViewId('')
         setMediaFilter('all')
-        setSortKey('recent')
-        setSortOrder('descending')
+        setFilters(defaultFilters)
+        setFiltersOpen(false)
         setPersonSearch(undefined)
         setQuery('')
         setDebouncedQuery('')
@@ -3136,11 +3156,11 @@ export default function LibraryApp(): JSX.Element {
         })
 
         setActiveNav(sourceNav)
-        setActiveView('home')
+        setBrowseView('home')
         setActiveLibraryViewId('')
         setMediaFilter('all')
-        setSortKey('recent')
-        setSortOrder('descending')
+        setFilters(defaultFilters)
+        setFiltersOpen(false)
         setPersonSearch(undefined)
         setQuery('')
         setDebouncedQuery('')
@@ -3242,7 +3262,7 @@ export default function LibraryApp(): JSX.Element {
         if (!changed.size) return
         allItemsRef.current = nextItems
         setAllItems(nextItems)
-        setVisibleItems((current) => {
+        setListedItems((current) => {
           const updated = mapChanged(current, (candidate) => changed.get(candidate.id) ?? candidate)
           return activeNavRef.current === 'continue'
             ? sortContinueWatchingItems(updated.filter((item) => item.continueWatching || (item.progress > 0 && item.progress < 1)))
@@ -3332,7 +3352,7 @@ export default function LibraryApp(): JSX.Element {
         const replace = (candidate: MediaItem): MediaItem => candidate.id === updatedItem.id ? updatedItem : candidate
         allItemsRef.current = allItemsRef.current.map(replace)
         setAllItems(allItemsRef.current)
-        setVisibleItems((current) => current.map(replace))
+        setListedItems((current) => current.map(replace))
         setContinueItems((current) => current.map(replace))
         setDetailItemsById((current) => new Map(current).set(updatedItem.id, updatedItem))
         void client.updateItem(updatedItem)
@@ -3351,7 +3371,7 @@ export default function LibraryApp(): JSX.Element {
     postNativeCommand({ type: 'command', command: 'requestGlobalVideoPassthroughSettings' })
     postNativeCommand({ type: 'command', command: 'requestGlobalAudioPassthroughSettings' })
     return unsubscribe
-  }, [activeLibraryViewId, activeNav, activeView, client, debouncedQuery, mediaFilter, selectedId, sortKey, sortOrder, sources])
+  }, [activeLibraryViewId, activeNav, activeView, client, debouncedQuery, mediaFilter, selectedId, sources])
 
   useEffect(() => {
     const requestRefresh = (): void => {
@@ -3453,91 +3473,97 @@ export default function LibraryApp(): JSX.Element {
     const activeSourceKind = activeSourceId ? sources.find((source) => source.id === activeSourceId)?.kind : undefined
     const activeSession = activeSourceId ? embySessionsBySourceId.get(activeSourceId) : undefined
 
-    function showRows(rows: MediaItem[]): void {
+    const term = debouncedQuery.trim()
+    const remoteListing = activeSourceKind === 'Emby' && Boolean(fetchCatalog || term)
+    let cursor: EmbyListingWindow = {}
+    let pending = false
+    setMoreResults(undefined)
+    setListingStatus(remoteListing ? 'loading' : 'ready')
+
+    function showRows(rows: MediaItem[], append = false, cached = false): void {
       if (cancelled) return
+      setListingStatus(cached ? 'cached' : 'ready')
       setListedView(activeView)
-      setVisibleItems(rows)
+      setListedQuery(term)
+      if (!term) setSearchView('home')
+      if (append) {
+        setListedItems(current => {
+          const seen = new Set(current.map(item => item.id))
+          return [...current, ...rows.filter(item => !seen.has(item.id))]
+        })
+      } else {
+        setListedItems(rows)
+      }
     }
 
-    async function loadVisibleItems(): Promise<void> {
-      if (activeSourceKind === 'Emby' && activeSession && activeLibraryViewId && !debouncedQuery.trim()) {
-        try {
-          const rows = await listEmbyLibraryView(activeSession, {
-            libraryViewId: activeLibraryViewId,
-            view: activeView,
-            filterKey: mediaFilter,
-            sortKey,
-            sortOrder,
-            signal: abortController.signal
-          })
-          if (!cancelled) {
-            showRows(applyEmbyPlaylistMembership(
-              activeSourceId,
-              rows,
-              embyPlaylistsBySourceId.get(activeSourceId) ?? []
-            ))
-          }
-          return
-        } catch (error) {
-          if (abortController.signal.aborted) return
-          debugLibraryPlayback(`emby view load failed source=${activeSourceId} view=${activeLibraryViewId} error=${errorText(error)}`)
+    async function loadVisibleItems(append = false): Promise<void> {
+      if (cancelled || pending) return
+      pending = true
+      if (activeSession && remoteListing) {
+        const next = { ...cursor }
+        const options = {
+          libraryViewId: activeLibraryViewId || undefined,
+          view: activeView,
+          filterKey: mediaFilter,
+          ...defaultListingOrder,
+          signal: abortController.signal,
+          window: next
         }
-      }
-
-      if (activeSourceKind === 'Emby' && activeSession && debouncedQuery.trim()) {
         try {
-          const rows = personSearch && personSearch.sourceId === activeSourceId && personSearch.name === debouncedQuery.trim()
-            ? await searchEmbyPersonLibrary(activeSession, {
-                id: personSearch.personId,
-                name: personSearch.name
-              }, {
-                libraryViewId: activeLibraryViewId || undefined,
-                view: activeView,
-                filterKey: mediaFilter,
-                sortKey,
-                sortOrder,
-                signal: abortController.signal
-              })
-            : await searchEmbyLibrary(activeSession, debouncedQuery, {
-                libraryViewId: activeLibraryViewId || undefined,
-                view: activeView,
-                filterKey: mediaFilter,
-                sortKey,
-                sortOrder,
-                signal: abortController.signal
-              })
-          if (!cancelled) {
-            showRows(applyEmbyPlaylistMembership(
-              activeSourceId,
-              rows,
-              embyPlaylistsBySourceId.get(activeSourceId) ?? []
-            ))
-          }
+          const rows = !term
+            ? await listEmbyLibraryView(activeSession, { ...options, catalogParams: JSON.parse(serverParams) })
+            : personSearch?.sourceId === activeSourceId && personSearch.name === term
+              ? await searchEmbyPersonLibrary(activeSession, { id: personSearch.personId, name: term }, options)
+              : await searchEmbyLibrary(activeSession, term, options)
+          if (cancelled) return
+          cursor = next
+          const more = cursor.titles || cursor.episodes
+          if (!term && more) setLargeScope(catalogScope)
+          setMoreResults(more ? {
+            total: term ? undefined : cursor.titles?.total,
+            load: () => {
+              if (pending || cancelled) return
+              setListingStatus('loading')
+              void loadVisibleItems(true)
+            }
+          } : undefined)
+          showRows(applyEmbyPlaylistMembership(activeSourceId, rows, embyPlaylistsBySourceId.get(activeSourceId) ?? []), append)
           return
         } catch (error) {
-          if (abortController.signal.aborted) return
-          debugLibraryPlayback(`emby search failed source=${activeSourceId} error=${errorText(error)}`)
+          if (cancelled) return
+          debugLibraryPlayback(`emby listing failed source=${activeSourceId} error=${errorText(error)}`)
+          if (append) {
+            setListingStatus('ready')
+            setMoreResults(current => current && { ...current, failed: true })
+            return
+          }
+        } finally {
+          pending = false
         }
       }
 
       const rows = await client.listItems({
         navKey: activeNav,
         view: activeView,
-        search: debouncedQuery,
-        sortKey,
-        sortOrder,
+        search: term,
+        ...defaultListingOrder,
         filterKey: mediaFilter,
         libraryViewId: activeSourceKind === 'Emby' ? activeLibraryViewId : undefined
       })
-      showRows(rows)
+      showRows(rows, false, remoteListing)
     }
 
-    void loadVisibleItems()
+    // Give rapid facet changes time to settle before starting a server query.
+    const timer = remoteListing && !term && serverParams !== '{}'
+      ? window.setTimeout(() => { void loadVisibleItems() }, 240)
+      : undefined
+    if (timer === undefined) void loadVisibleItems()
     return () => {
+      if (timer !== undefined) window.clearTimeout(timer)
       cancelled = true
       abortController.abort()
     }
-  }, [activeLibraryViewId, activeNav, activeView, client, debouncedQuery, embyPlaylistsBySourceId, embySessionsBySourceId, mediaFilter, personSearch, sortKey, sortOrder, sources])
+  }, [activeLibraryViewId, activeNav, activeView, catalogScope, client, debouncedQuery, embyPlaylistsBySourceId, embySessionsBySourceId, fetchCatalog, mediaFilter, personSearch, serverParams, sources])
 
   useEffect(() => {
     const selectedItemStillAvailable = Boolean(
@@ -3563,7 +3589,7 @@ export default function LibraryApp(): JSX.Element {
 
   useLayoutEffect(() => {
     setListingPage(1)
-  }, [activeLibraryViewId, activeNav, listedView, debouncedQuery, mediaFilter, sortKey, sortOrder])
+  }, [activeLibraryViewId, activeNav, listedView, listedQuery, selectedView, mediaFilter, filters])
 
   const listingPageCount = Math.max(1, Math.ceil(visibleItems.length / LIBRARY_LISTING_PAGE_SIZE))
   const effectiveListingPage = Math.min(listingPage, listingPageCount)
@@ -3769,23 +3795,37 @@ export default function LibraryApp(): JSX.Element {
     isActiveEmby
     && !activeLibraryViewId
     && listedView === 'home'
-    && !query.trim()
+    && !listedQuery
     && mediaFilter === 'all'
-    && sortKey === 'recent'
-    && sortOrder === 'descending'
+    && !filterCount && !filtersOpen && browseView === 'home'
     && scopedHomeSections.length
   )
   const showDetailPanel = Boolean(!isSourceSetup && selectedItem && isDetailOpen)
+  const loadMore = moreResults && !showHomeSections ? (
+    <div className="library-remote-range">
+      <span role="status">
+        {moreResults.failed ? (language === 'zh' ? '加载失败，已保留当前结果' : 'Could not load more. Current results kept.')
+          : language === 'zh'
+            ? `已载入 ${listedItems.length}${moreResults.total ? ' / ' + moreResults.total : ''} 项 · 当前统计与排序基于已载入内容`
+            : `Loaded ${listedItems.length}${moreResults.total ? ' of ' + moreResults.total : ''} · Counts and sort reflect loaded items`}
+      </span>
+      <button className="library-secondary-action" type="button" onClick={moreResults.load} disabled={listingStatus === 'loading'}>
+        {listingStatus === 'loading' ? (language === 'zh' ? '加载中…' : 'Loading…')
+          : language === 'zh' ? '加载更多' : 'Load more'}
+      </button>
+    </div>
+  ) : null
   const highlightedItemId = showDetailPanel ? selectedItem?.id ?? '' : ''
   const useMainOnlyLayout = Boolean(isSourceSetup || !showDetailPanel)
   const isInsideEmbyLibraryView = Boolean(isActiveEmby && activeLibraryViewId)
-  const showLibraryViewTabs = !isInsideEmbyLibraryView
-  const showContinueSection = Boolean(!isInsideEmbyLibraryView && (!isActiveEmby || mediaFilter === 'all'))
-  const showSortControl = Boolean(activeLibraryViewId || (!isActiveEmby && activeView !== 'home'))
+  const showLibraryViewTabs = !isInsideEmbyLibraryView || Boolean(listedQuery) || fullCatalog || browseView !== 'home'
+  const showContinueSection = !listedQuery && !filtersOpen && !filterCount && !isInsideEmbyLibraryView && (!isActiveEmby || mediaFilter === 'all')
   const listingBaseTitle = activeLibraryTitle ?? (activeSource ? `${activeSource.name} ${language === 'zh' ? '主页' : 'Home'}` : navLabel(activeNav, sourceMap, language))
-  const listingTitle = mediaFilter === 'all'
-    ? listingBaseTitle
-    : `${listingBaseTitle} · ${mediaFilter === 'inProgress' ? '继续观看' : '筛选'}`
+  const listingTitle = listedQuery
+    ? (language === 'zh' ? '搜索结果' : 'Search results')
+    : mediaFilter === 'all'
+      ? listingBaseTitle
+      : `${listingBaseTitle} · ${mediaFilter === 'inProgress' ? '继续观看' : '筛选'}`
   const serverUrl = buildServerAddress(serverProtocol, serverHost, serverPort, serverPath)
   const smbSelectedRows = selectedPathRows(smbSelectedPaths)
   const webDavSelectedRows = selectedPathRows(webDavSelectedPaths)
@@ -3802,7 +3842,9 @@ export default function LibraryApp(): JSX.Element {
   const localizedPrimaryNav = localizedNav(primaryNav, language)
   const localizedSmartNav = localizedNav(smartNav, language)
   const viewTabs = localizedViewTabs(language)
-  const sortOptions = localizedSortOptions(language)
+  if ((searchResults && searchResults.folders.length) || selectedView === 'folders') {
+    viewTabs.push({ key: 'folders', label: language === 'zh' ? '合集' : 'Collections' })
+  }
   const pageEyebrow = sourceSetupMode === 'settings'
     ? settingsLabels.globalSettings
     : sourceSetupMode === 'select'
@@ -3987,8 +4029,8 @@ export default function LibraryApp(): JSX.Element {
         navKey: options.navKey,
         view: options.view ?? activeView,
         search: options.search ?? debouncedQuery,
-        sortKey: options.sortKey ?? sortKey,
-        sortOrder: options.sortOrder ?? sortOrder,
+        sortKey: options.sortKey ?? defaultListingOrder.sortKey,
+        sortOrder: options.sortOrder ?? defaultListingOrder.sortOrder,
         filterKey: options.filterKey ?? mediaFilter,
         libraryViewId: activeSourceKind === 'Emby' ? options.libraryViewId ?? activeLibraryViewId : undefined
       }),
@@ -3998,18 +4040,18 @@ export default function LibraryApp(): JSX.Element {
     setSources(sourceRows)
     setAllItems(allRows)
     setContinueItems(continueRows)
-    setVisibleItems(visibleRows)
+    setListedItems(visibleRows)
     setHomeSections(homeRows)
     return visibleRows
   }
 
   function activateFileSystemSource(source: LibrarySource, visibleRows: MediaItem[]): void {
     setActiveNav(`source:${source.id}` as NavKey)
-    setActiveView('home')
+    setBrowseView('home')
     setActiveLibraryViewId('')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setDebouncedQuery('')
@@ -4196,8 +4238,7 @@ export default function LibraryApp(): JSX.Element {
         navKey: activeNav,
         view: activeView,
         search: debouncedQuery,
-        sortKey,
-        sortOrder,
+        ...defaultListingOrder,
         filterKey: mediaFilter,
         libraryViewId: activeSourceKind === 'Emby' ? activeLibraryViewId : undefined
       }),
@@ -4207,7 +4248,7 @@ export default function LibraryApp(): JSX.Element {
     setSources(sourceRows)
     setAllItems(allRows)
     setContinueItems(continueRows)
-    setVisibleItems(visibleRows)
+    setListedItems(visibleRows)
     setHomeSections(homeRows)
     setSelectedId(selectedUpdatedId)
     setDetailItemsById((current) => {
@@ -4481,7 +4522,7 @@ export default function LibraryApp(): JSX.Element {
         if (existing) {
           allItemsRef.current = mapChanged(allItemsRef.current, patch)
           setAllItems(allItemsRef.current)
-          setVisibleItems((current) => mapChanged(current, patch))
+          setListedItems((current) => mapChanged(current, patch))
           setContinueItems((current) => mapChanged(current, patch))
           void client.updateItem(patch(existing)).catch(() => debugLibraryPlayback('trailer cache write failed'))
         }
@@ -4515,8 +4556,7 @@ export default function LibraryApp(): JSX.Element {
       view: activeView,
       search: debouncedQuery,
       filterKey: mediaFilter,
-      sortKey,
-      sortOrder,
+      ...defaultListingOrder,
       libraryViewId: activeLibraryViewId
     })
     setDetailItemsById((current) => {
@@ -4564,8 +4604,7 @@ export default function LibraryApp(): JSX.Element {
       view: activeView,
       search: debouncedQuery,
       filterKey: mediaFilter,
-      sortKey,
-      sortOrder,
+      ...defaultListingOrder,
       libraryViewId: activeLibraryViewId
     })
     setDetailItemsById((current) => {
@@ -4604,8 +4643,7 @@ export default function LibraryApp(): JSX.Element {
         navKey: activeNav,
         view: activeView,
         search: debouncedQuery,
-        sortKey,
-        sortOrder,
+        ...defaultListingOrder,
         filterKey: mediaFilter
       }),
       client.listHomeSections()
@@ -4613,7 +4651,7 @@ export default function LibraryApp(): JSX.Element {
     setSources(sourceRows)
     setAllItems(allRows)
     setContinueItems(continueRows)
-    setVisibleItems(visibleRows)
+    setListedItems(visibleRows)
     setHomeSections(homeRows)
     setDetailItemsById((current) => {
       const next = new Map(current)
@@ -4693,15 +4731,15 @@ export default function LibraryApp(): JSX.Element {
     setAllItems(allRows)
     setContinueItems(continueRows)
     setHomeSections(homeRows)
-    setVisibleItems(visibleRows)
+    setListedItems(visibleRows)
     setSourceSetupMode(sourceRows.length ? 'hidden' : 'select')
     setEditingSourceId('')
     setActiveNav(fallbackNav)
-    setActiveView('home')
+    setBrowseView('home')
     setActiveLibraryViewId('')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setDebouncedQuery('')
@@ -4763,7 +4801,7 @@ export default function LibraryApp(): JSX.Element {
             candidate.id === updatedItem.id ? updatedItem : candidate
           allItemsRef.current = allItemsRef.current.map(replaceUpdatedItem)
           setAllItems(allItemsRef.current)
-          setVisibleItems((current) => current.map(replaceUpdatedItem))
+          setListedItems((current) => current.map(replaceUpdatedItem))
           setContinueItems((current) => current.map(replaceUpdatedItem))
           setDetailItemsById((current) => new Map(current).set(updatedItem.id, updatedItem))
           debugLibraryPlayback(`tmdb source scrape item ok source=${sourceId} item=${item.id} tmdb=${updatedItem.externalIds?.tmdb ?? 'unknown'}`)
@@ -4797,8 +4835,7 @@ export default function LibraryApp(): JSX.Element {
           navKey: activeNav,
           view: activeView,
           search: debouncedQuery,
-          sortKey,
-          sortOrder,
+          ...defaultListingOrder,
           filterKey: mediaFilter,
           libraryViewId: activeSourceKind === 'Emby' ? activeLibraryViewId : undefined
         }),
@@ -4808,7 +4845,7 @@ export default function LibraryApp(): JSX.Element {
       setSources(sourceRows)
       setAllItems(allRows)
       setContinueItems(continueRows)
-      setVisibleItems(visibleRows)
+      setListedItems(visibleRows)
       setHomeSections(homeRows)
       setSelectedId((current) => representativeIdByMergedId.get(current) ?? current)
       setDetailItemsById((current) => {
@@ -5182,7 +5219,7 @@ export default function LibraryApp(): JSX.Element {
     const remainingItems = allItems.filter((candidate) => candidate.sourceId === item.sourceId && candidate.id !== item.id)
     await client.upsertSourceItems({ ...source, itemCount: remainingItems.length }, remainingItems)
     setAllItems((current) => current.filter((candidate) => candidate.id !== item.id))
-    setVisibleItems((current) => current.filter((candidate) => candidate.id !== item.id))
+    setListedItems((current) => current.filter((candidate) => candidate.id !== item.id))
     setContinueItems((current) => current.filter((candidate) => candidate.id !== item.id))
     setDetailItemsById((current) => {
       const next = new Map(current)
@@ -5381,10 +5418,10 @@ export default function LibraryApp(): JSX.Element {
       if (source.kind === 'SMB') {
         openSmbSetup(source)
         setActiveNav(`source:${sourceId}` as NavKey)
-        setActiveView('home')
+        setBrowseView('home')
         setMediaFilter('all')
-        setSortKey('recent')
-        setSortOrder('descending')
+        setFilters(defaultFilters)
+        setFiltersOpen(false)
         setQuery('')
         setDebouncedQuery('')
         return
@@ -5392,10 +5429,10 @@ export default function LibraryApp(): JSX.Element {
       if (source.kind === 'WebDAV') {
         openWebDavSetup(source)
         setActiveNav(`source:${sourceId}` as NavKey)
-        setActiveView('home')
+        setBrowseView('home')
         setMediaFilter('all')
-        setSortKey('recent')
-        setSortOrder('descending')
+        setFilters(defaultFilters)
+        setFiltersOpen(false)
         setQuery('')
         setDebouncedQuery('')
         return
@@ -5403,11 +5440,11 @@ export default function LibraryApp(): JSX.Element {
       setSourceSetupMode('localFolder')
       setEditingSourceId(sourceId)
       setActiveNav(`source:${sourceId}` as NavKey)
-      setActiveView('home')
+      setBrowseView('home')
       setActiveLibraryViewId('')
       setMediaFilter('all')
-      setSortKey('recent')
-      setSortOrder('descending')
+      setFilters(defaultFilters)
+      setFiltersOpen(false)
       setPersonSearch(undefined)
       setQuery('')
       setDebouncedQuery('')
@@ -5427,11 +5464,11 @@ export default function LibraryApp(): JSX.Element {
     setSourceSetupMode('emby')
     setEditingSourceId(sourceId)
     setActiveNav(`source:${sourceId}` as NavKey)
-    setActiveView('home')
+    setBrowseView('home')
     setActiveLibraryViewId('')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setDebouncedQuery('')
@@ -5463,11 +5500,11 @@ export default function LibraryApp(): JSX.Element {
     setSourceSetupMode('hidden')
     setEditingSourceId('')
     setActiveNav(navKey)
-    setActiveView('home')
+    setBrowseView('home')
     setActiveLibraryViewId('')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setDebouncedQuery('')
@@ -5502,11 +5539,12 @@ export default function LibraryApp(): JSX.Element {
     if (source) {
       setActiveNav(`source:${source.id}` as NavKey)
     }
-    setActiveView('home')
+    setBrowseView('home')
     setActiveLibraryViewId('')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
+    setSearchView('home')
     setPersonSearch(source?.kind === 'Emby' ? { sourceId, personId: person.id, name } : undefined)
     setQuery(name)
     setDebouncedQuery(name)
@@ -5518,13 +5556,13 @@ export default function LibraryApp(): JSX.Element {
   const openLibraryView = useCallback((viewId: string): void => {
     if (!viewId) return
     // Keep unrelated home results out of the grid while Emby loads the full view.
-    setVisibleItems((rows) => filterByLibraryView(rows, scopedHomeSections, viewId))
+    setListedItems((rows) => filterByLibraryView(rows, scopedHomeSections, viewId))
     libraryMainRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
     setActiveLibraryViewId(viewId)
-    setActiveView('home')
+    setBrowseView('home')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setDebouncedQuery('')
@@ -5534,10 +5572,10 @@ export default function LibraryApp(): JSX.Element {
   }, [scopedHomeSections])
 
   function openContinueListing(): void {
-    setActiveView('home')
+    setBrowseView('home')
     setMediaFilter('inProgress')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setSelectedId('')
@@ -5549,10 +5587,10 @@ export default function LibraryApp(): JSX.Element {
     if (activeLibraryViewId) {
       setActiveLibraryViewId('')
     }
-    setActiveView('home')
+    setBrowseView('home')
     setMediaFilter('all')
-    setSortKey('recent')
-    setSortOrder('descending')
+    setFilters(defaultFilters)
+    setFiltersOpen(false)
     setPersonSearch(undefined)
     setQuery('')
     setDebouncedQuery('')
@@ -5562,8 +5600,9 @@ export default function LibraryApp(): JSX.Element {
   }, [activeLibraryViewId])
 
   function changeActiveView(view: LibraryView): void {
-    if (view === activeView) return
-    setActiveView(view)
+    if (view === selectedView) return
+    if (listedQuery) setSearchView(view)
+    else setBrowseView(view)
     setSelectedId('')
     setIsDetailOpen(false)
     setPlayIntent('')
@@ -5578,13 +5617,8 @@ export default function LibraryApp(): JSX.Element {
     })
   }, [listingPageCount, effectiveListingPage])
 
-  function changeSortKey(sort: SortKey): void {
-    if (sort === sortKey) {
-      setSortOrder((current) => current === 'descending' ? 'ascending' : 'descending')
-    } else {
-      setSortKey(sort)
-      setSortOrder('descending')
-    }
+  function changeLibraryFilters(next: LibraryFilters): void {
+    setFilters(next)
     setSelectedId('')
     setIsDetailOpen(false)
     setPlayIntent('')
@@ -5666,14 +5700,14 @@ export default function LibraryApp(): JSX.Element {
       setSources(sourceRows)
       setAllItems(allRows)
       setContinueItems(continueRows)
-      setVisibleItems(visibleRows)
+      setListedItems(visibleRows)
       setHomeSections(homeRows)
       setActiveNav(sourceNav)
-      setActiveView('home')
+      setBrowseView('home')
       setActiveLibraryViewId('')
       setMediaFilter('all')
-      setSortKey('recent')
-      setSortOrder('descending')
+      setFilters(defaultFilters)
+      setFiltersOpen(false)
       setPersonSearch(undefined)
       setQuery('')
       setSelectedId(visibleRows[0]?.id ?? '')
@@ -5873,17 +5907,13 @@ export default function LibraryApp(): JSX.Element {
                     placeholder={language === 'zh' ? '搜索关键字' : 'Search library'}
                   />
                 </label>
-                {showSortControl ? (
-                  <ToolbarSelect
-                    value={sortKey}
-                    options={sortOptions}
-                    ariaLabel={language === 'zh' ? '排序' : 'Sort'}
-                    statusIcon={sortOrder === 'descending'
-                      ? <ArrowDownWideNarrow size={15} />
-                      : <ArrowUpNarrowWide size={15} />}
-                    onChange={changeSortKey}
-                  />
-                ) : null}
+                <button type="button" className={`filter-trigger ${filtersOpen || filterCount ? 'is-active' : ''}`}
+                  aria-expanded={filtersOpen} aria-label={language === 'zh' ? '筛选与排序' : 'Filter and sort'}
+                  onClick={() => setFiltersOpen(open => !open)}>
+                  <SlidersHorizontal size={15} />
+                  <span>{language === 'zh' ? '筛选与排序' : 'Filter and sort'}</span>
+                  {filterCount > 0 && <m.b {...reveal} key={filterCount}>{filterCount}</m.b>}
+                </button>
               </div>
               {!isActiveEmby ? (
                 <div className="library-toolbar-secondary-actions">
@@ -5958,6 +5988,9 @@ export default function LibraryApp(): JSX.Element {
         ) : null}
         </AnimatePresence>
 
+        {!isSourceSetup && <LibraryFilterPanel language={language} open={filtersOpen} filters={filters}
+          items={listedItems} count={visibleItems.length} status={listingStatus}
+          onChange={changeLibraryFilters} onClose={() => setFiltersOpen(false)} />}
         <AnimatePresence mode="wait" initial={false}>
         <m.div className="library-scene" {...reveal} key={`${sourceSetupMode}:${activeNav}:${activeLibraryViewId}`}>
         {sourceSetupMode === 'settings' ? (
@@ -6377,26 +6410,30 @@ export default function LibraryApp(): JSX.Element {
           </section>
         ) : (
           <>
+            <AnimatePresence initial={false} mode="popLayout">
             {showLibraryViewTabs ? (
-            <section className="library-view-tabs" aria-label={language === 'zh' ? '媒体类型' : 'Media type'}>
+            <m.section key="tabs" {...reveal} className="library-view-tabs" aria-label={language === 'zh' ? '媒体类型' : 'Media type'}
+              style={{ '--view-count': viewTabs.length } as CSSProperties}>
               <span className="library-view-indicator" aria-hidden="true"
-                style={{ '--view-index': viewTabs.findIndex((tab) => tab.key === activeView) } as CSSProperties} />
+                style={{ '--view-index': viewTabs.findIndex((tab) => tab.key === selectedView) } as CSSProperties} />
               {viewTabs.map((tab) => (
                 <button
                   key={tab.key}
-                  className={activeView === tab.key ? 'is-selected' : ''}
-                  aria-pressed={activeView === tab.key}
+                  className={selectedView === tab.key ? 'is-selected' : ''}
+                  aria-pressed={selectedView === tab.key}
                   type="button"
                   onClick={() => changeActiveView(tab.key)}
                 >
                   {tab.label}
+                  {searchResults && (listedQuery || serverParams === '{}') &&
+                    <m.small key={searchResults[tab.key].length} {...reveal}>{searchResults[tab.key].length}</m.small>}
                 </button>
               ))}
-            </section>
+            </m.section>
             ) : null}
 
             {showContinueSection ? (
-            <section className="library-continue">
+            <m.section key="continue" {...reveal} className="library-continue">
               <div className="library-section-heading">
                 <span>{activeSource ? `${activeSource.name} · ${language === 'zh' ? '继续观看' : 'Continue watching'}` : (language === 'zh' ? '继续观看' : 'Continue watching')}</span>
                 <button type="button" onClick={isActiveEmby ? openContinueListing : () => selectNavigation('continue')}>
@@ -6418,10 +6455,14 @@ export default function LibraryApp(): JSX.Element {
               ) : (
                 <LibraryEmptyState icon={<Clock3 size={24} />} title="暂无继续观看" caption="当前没有来自真实媒体源的播放进度" />
               )}
-            </section>
+            </m.section>
             ) : null}
+            </AnimatePresence>
 
-            <div ref={listingSectionRef} className="library-results" aria-busy={listedView !== activeView}>
+            <m.div ref={listingSectionRef} className="library-results" layout="position"
+              layoutDependency={`${showLibraryViewTabs}:${showContinueSection}`}
+              aria-busy={listingStatus === 'loading' || listedView !== activeView || listedQuery !== debouncedQuery.trim()}>
+              {loadMore}
               {showHomeSections ? (
                 <LibraryHomeView
                   sections={scopedHomeSections}
@@ -6451,11 +6492,12 @@ export default function LibraryApp(): JSX.Element {
                       : (language === 'zh' ? '当前没有来自真实媒体源的条目。' : 'There are no items from the selected source.')}
                   sourceFor={sourceFor}
                   onSelect={selectMediaItem}
-                  onReset={resetCurrentListing}
+                  onReset={filterCount ? () => changeLibraryFilters(defaultFilters) : resetCurrentListing}
                   onPageChange={changeListingPage}
                 />
               )}
-            </div>
+              {visibleItems.length > 12 && effectiveListingPage === listingPageCount && loadMore}
+            </m.div>
           </>
         )}
         </m.div>

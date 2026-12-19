@@ -2447,7 +2447,8 @@
 .library-view-tabs {
   position: relative;
   display: inline-grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(var(--view-count, 3), 1fr);
+  max-width: 100%;
   justify-self: start;
   gap: 4px;
   margin-top: 0;
@@ -2471,6 +2472,10 @@
 
 .library-view-tabs button {
   position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   min-width: 70px;
   height: 30px;
   border: 0;
@@ -2479,6 +2484,12 @@
   color: var(--library-muted);
   font-size: 12px;
   font-weight: 750;
+}
+
+.library-view-tabs small {
+  color: inherit;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .library-view-tabs button:hover,

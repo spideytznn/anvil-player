@@ -13,7 +13,7 @@
 namespace anvil::app {
 
 // Also read by scripts/build-installer.ps1. Public releases use vMAJOR.MINOR.PATCH.
-inline constexpr wchar_t kAppVersion[] = L"1.2.0";
+inline constexpr wchar_t kAppVersion[] = L"1.3.0";
 
 struct UpdateAsset {
     std::wstring version;

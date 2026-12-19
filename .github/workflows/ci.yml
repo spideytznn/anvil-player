@@ -32,6 +32,10 @@ jobs:
         working-directory: src/AnvilPlayer.App/webui
         run: npm run lint
 
+      - name: Test Web UI
+        working-directory: src/AnvilPlayer.App/webui
+        run: npm test
+
       - name: Build Web UI
         working-directory: src/AnvilPlayer.App/webui
         run: npm run build
